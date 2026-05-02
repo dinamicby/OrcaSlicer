@@ -1,5 +1,6 @@
 #include "BoundingBox.hpp"
 #include "Config.hpp"
+#include "GCodeWriter.hpp"
 #include "Polygon.hpp"
 #include "PrintConfig.hpp"
 #include "libslic3r.h"
@@ -24,10 +25,12 @@
 #include "Time.hpp"
 #include "GCode/ExtrusionProcessor.hpp"
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <chrono>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <math.h>
 #include <optional>
@@ -359,11 +362,13 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
     {
         reset_path();
         for (const ExtrusionPath &extrusion_path : paths) {
-            //BBS: Don't need to save duplicated point into wipe path
-            if (!path.empty() && !extrusion_path.empty() && path.last_point() == extrusion_path.first_point())
-                path.append(extrusion_path.polyline.points.begin() + 1, extrusion_path.polyline.points.end());
-            else
-                path.append(extrusion_path.polyline);
+            Polyline xy = extrusion_path.polyline.to_polyline();
+            if (!path.empty() && !xy.empty() && path.last_point() == xy.first_point())
+                path.append(xy.points.begin() + 1, xy.points.end());
+            else {
+                xy.fitting_result = extrusion_path.polyline.fitting_result;
+                path.append(std::move(xy));
+            }
         }
         if (reverse)
             path.reverse();
@@ -1943,6 +1948,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     // resets analyzer's tracking data
     m_last_height  = 0.f;
     m_last_layer_z = 0.f;
+    m_last_path_z_contoured = false;
     m_max_layer_z  = 0.f;
     m_last_width = 0.f;
     m_is_role_based_fan_on.fill(false);
@@ -4711,7 +4717,7 @@ LayerResult GCode::process_layer(
                 // extruder_offset matches `extruder_id`, which need not be the
                 // writer's currently-active extruder.
                 const Vec2d last_bed =
-                    unscale(m_last_pos) + m_origin - ext_off;
+                    unscale(last_pos()) + m_origin - ext_off;
                 const Vec2f last_mm(float(last_bed.x()), float(last_bed.y()));
                 const float nozzle_d = float(m_config.nozzle_diameter.get_at(extruder_id));
 
@@ -4846,7 +4852,13 @@ void GCode::append_full_config(const Print &print, std::string &str)
         return banned_keys.find(key) != banned_keys.end();
     };
     std::ostringstream ss;
+    bool zaa_enabled = print.default_region_config().zaa_enabled;
+    for (size_t i = 0; !zaa_enabled && i < print.num_print_regions(); ++i)
+        zaa_enabled = print.get_print_region(i).config().zaa_enabled;
     for (const std::string& key : cfg.keys()) {
+        // Keep the legacy G-code config block byte-for-byte when contouring is disabled.
+        if (!zaa_enabled && (key.compare(0, 4, "zaa_") == 0 || (key == "ironing_expansion" && cfg.opt_float(key) == 0.)))
+            continue;
         if (!is_banned(key) && !cfg.option(key)->is_nil()) {
             if (key == "wipe_tower_x" || key == "wipe_tower_y") {
                 ss << std::fixed << std::setprecision(3) << "; " << key << " = " << dynamic_cast<const ConfigOptionFloats*>(cfg.option(key))->get_at(print.get_plate_index()) << "\n";
@@ -4876,12 +4888,12 @@ void GCode::set_extruders(const std::vector<unsigned int> &extruder_ids)
 void GCode::set_origin(const Vec2d &pointf)
 {
     // if origin increases (goes towards right), last_pos decreases because it goes towards left
-    const Point translate(
+    const Point3 translate(
         scale_(m_origin(0) - pointf(0)),
         scale_(m_origin(1) - pointf(1))
     );
     m_last_pos += translate;
-    m_wipe.path.translate(translate);
+    m_wipe.path.translate(translate.to_point());
     m_origin = pointf;
 }
 
@@ -4972,11 +4984,16 @@ static double perimeter_path_speed(const ExtrusionPath &path, double speed, doub
     return small_speed > 0 && is_perimeter(path.role()) && !is_bridge(path.role()) ? small_speed : speed;
 }
 
-std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, double speed, const ExtrusionEntitiesPtr& region_perimeters, const Point* start_point, const WipeInwardSupport* wipe_support)
+std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
+                                const std::string&          description,
+                                double                      speed,
+                                const ExtrusionEntitiesPtr& region_perimeters,
+                                const Point*                start_point,
+                                const WipeInwardSupport*    wipe_support)
 {
-    
     // get a copy; don't modify the orientation of the original loop object otherwise
     // next copies (if any) would not detect the correct orientation
+    ExtrusionLoop loop = loop_ref;
 
     bool is_hole = (loop.loop_role() & elrHole) == elrHole;
 
@@ -5074,13 +5091,14 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
         const double nozzle_diam = nozzle_diameter;
 
         // note: previous & next are inverted to extrude "in the opposite direction, and we are "rewinding"
-        Point previous_point = paths.front().polyline.points[1];
-        Point current_point = paths.front().polyline.points.front();
-        Point next_point = paths.back().polyline.points.back();
+        Point previous_point = Point(paths.front().polyline.points[1].x(), paths.front().polyline.points[1].y());
+        Point current_point = Point(paths.front().polyline.points.front().x(), paths.front().polyline.points.front().y());
+        Point next_point = Point(paths.back().polyline.points.back().x(), paths.back().polyline.points.back().y());
 
         // can happen if seam_gap is null
         if (next_point == current_point) {
-            next_point = paths.back().polyline.points[paths.back().polyline.points.size() - 2];
+            const Point3 &p3 = paths.back().polyline.points[paths.back().polyline.points.size() - 2];
+            next_point = Point(p3.x(), p3.y());
         }
 
         Point a = next_point;  // second point
@@ -5142,18 +5160,19 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
                 // right on the outer surface this move exists to keep clean.
                 // The move takes the ramp's height and role, not the loop's first path's: when the clipped seam
                 // gap swallows that path, the ramp starts on the next one, e.g. an overhang of bridge height.
-                ExtrusionPathSloped fake_path_wipe(Polyline{pt, ramp->first_point()}, *ramp,
+                ExtrusionPathSloped fake_path_wipe(Polyline3(Points3{Point3(pt), ramp->first_point3()}), *ramp,
                                                    ExtrusionPathSloped::Slope{1., 0.},
                                                    ExtrusionPathSloped::Slope{ramp->slope_begin.z_ratio, 0.});
                 fake_path_wipe.set_force_no_extrusion(true);
                 fake_path_wipe.mm3_per_mm = 0;
-                // _extrude() takes the path by reference; extrude_path() takes a copy and would drop the slope.
+                // Keep the previously stored wipe path for the real extrusion.
                 m_multi_flow_segment_path_pa_set = false;
                 m_multi_flow_segment_path_average_mm3_per_mm = 0;
                 gcode += this->_extrude(fake_path_wipe, "move inwards before retraction/seam", speed);
             } else {
                 // use extrude instead of travel_to_xy to trigger the unretract
-                ExtrusionPath fake_path_wipe(Polyline{pt, first_path != nullptr ? first_path->first_point() : current_point}, paths.front());
+                const auto &target = first_path ? *first_path : paths.front();
+                ExtrusionPath fake_path_wipe(Polyline3(Points3{Point3(pt), target.first_point3()}), target);
                 fake_path_wipe.set_force_no_extrusion(true);
                 fake_path_wipe.mm3_per_mm = 0;
                 //fake_path_wipe.set_extrusion_role(erExternalPerimeter);
@@ -5188,7 +5207,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     if (!enable_seam_slope) {
         for (ExtrusionPaths::iterator path = paths.begin(); path != paths.end(); ++path) {
             gcode += this->_extrude(*path, description, speed_for_path(*path));
-            // Orca: Adaptive PA - dont adapt PA after the first pultipath extrusion is completed
+            // Orca: Adaptive PA - dont adapt PA after the first multipath extrusion is completed
             // as we have already set the PA value to the average flow over the totality of the path
             // in the first extrude move
             // TODO: testing is needed with slope seams and adaptive PA.
@@ -5301,11 +5320,11 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     return gcode;
 }
 
-std::string GCode::extrude_multi_path(const ExtrusionMultiPath &multipath, std::string description, double speed)
+std::string GCode::extrude_multi_path(const ExtrusionMultiPath& multipath, const std::string& description, double speed)
 {
     // extrude along the path
     std::string gcode;
-    
+
     //Orca: calculate multipath average mm3_per_mm value over the length of the path.
     //This is used for adaptive PA
     m_multi_flow_segment_path_pa_set = false; // always emit PA on the first path of the multi-path
@@ -5322,10 +5341,10 @@ std::string GCode::extrude_multi_path(const ExtrusionMultiPath &multipath, std::
     if (total_multipath_length > 0.0)
         m_multi_flow_segment_path_average_mm3_per_mm = weighted_sum_mm3_per_mm / total_multipath_length;
     // Orca: end of multipath average mm3_per_mm value calculation
-    
+
     const auto *arc = dynamic_cast<const ExtrusionLoopArc*>(&multipath);
     const double small_speed = arc ? small_perimeter_speed(m_config, arc->loop_length, speed) : -1;
-    for (ExtrusionPath path : multipath.paths){
+    for (const ExtrusionPath &path : multipath.paths) {
         gcode += this->_extrude(path, description, perimeter_path_speed(path, speed, small_speed));
         // Orca: Adaptive PA - dont adapt PA after the first pultipath extrusion is completed
         // as we have already set the PA value to the average flow over the totality of the path
@@ -5340,7 +5359,11 @@ std::string GCode::extrude_multi_path(const ExtrusionMultiPath &multipath, std::
     return gcode;
 }
 
-std::string GCode::extrude_entity(const ExtrusionEntity &entity, std::string description, double speed, const ExtrusionEntitiesPtr& region_perimeters, const WipeInwardSupport* wipe_support)
+std::string GCode::extrude_entity(const ExtrusionEntity&      entity,
+                                  const std::string&          description,
+                                  double                      speed,
+                                  const ExtrusionEntitiesPtr& region_perimeters,
+                                  const WipeInwardSupport*    wipe_support)
 {
     if (const ExtrusionPath* path = dynamic_cast<const ExtrusionPath*>(&entity))
         return this->extrude_path(*path, description, speed);
@@ -5353,7 +5376,7 @@ std::string GCode::extrude_entity(const ExtrusionEntity &entity, std::string des
     return "";
 }
 
-std::string GCode::extrude_path(ExtrusionPath path, std::string description, double speed)
+std::string GCode::extrude_path(const ExtrusionPath& path, const std::string& description, double speed)
 {
     // Orca: Reset average multipath flow as this is a single line, single extrude volumetric speed path
     m_multi_flow_segment_path_pa_set = false;
@@ -5361,7 +5384,8 @@ std::string GCode::extrude_path(ExtrusionPath path, std::string description, dou
     //    description += ExtrusionEntity::role_to_string(path.role());
     std::string gcode = this->_extrude(path, description, speed);
     if (m_wipe.enable) {
-        m_wipe.path = std::move(path.polyline);
+        m_wipe.path = path.polyline.to_polyline();
+        m_wipe.path.fitting_result = path.polyline.fitting_result;
         m_wipe.path.reverse();
     }
 
@@ -5415,11 +5439,11 @@ std::string GCode::extrude_infill(const Print &print, const std::vector<ObjectBy
                     extrusions.emplace_back(ee);
             if (! extrusions.empty()) {
                 m_config.apply(print.get_print_region(&region - &by_region.front()).config());
-                chain_and_reorder_extrusion_entities(extrusions, &m_last_pos);
+                chain_and_reorder_extrusion_entities(extrusions, m_last_pos.to_point());
                 for (const ExtrusionEntity *fill : extrusions) {
                     auto *eec = dynamic_cast<const ExtrusionEntityCollection*>(fill);
                     if (eec) {
-                        for (ExtrusionEntity *ee : eec->chained_path_from(m_last_pos).entities)
+                        for (ExtrusionEntity *ee : eec->chained_path_from(m_last_pos.to_point()).entities)
                             gcode += this->extrude_entity(*ee, extrusion_name);
                     } else
                         gcode += this->extrude_entity(*fill, extrusion_name);
@@ -5450,7 +5474,7 @@ std::string GCode::extrude_support(const ExtrusionEntityCollection &support_fill
         if (extrusions.empty())
             return gcode;
 
-        chain_and_reorder_extrusion_entities(extrusions, &m_last_pos);
+        chain_and_reorder_extrusion_entities(extrusions, m_last_pos.to_point());
 
         const double  support_speed            = m_config.support_speed.value;
         const double  support_interface_speed  = m_config.get_abs_value("support_interface_speed");
@@ -5579,7 +5603,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
     // by the same rule.
     if (m_fan_paint_zones != nullptr && m_enable_cooling_markers && ! m_fan_paint_splitting) {
         const std::vector<FanPaintSpan> spans =
-            split_by_fan_paint_zones(path.polyline.points, fan_paint_line_bit(path.role()), *m_fan_paint_zones);
+            split_by_fan_paint_zones(to_points(path.polyline.points), fan_paint_line_bit(path.role()), *m_fan_paint_zones);
         if (! spans.empty())
             return this->_extrude_fan_painted(path, spans, description, speed);
     }
@@ -5604,21 +5628,37 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
     // Move to first point of extrusion path
     // path is 2D. But in slope lift case, lift z is done in travel_to function.
     // Add m_need_change_layer_lift_z when change_layer in case of no lift if m_last_pos is equal to path.first_point() by chance
-    if (!m_last_pos_defined || m_last_pos != path.first_point() || m_need_change_layer_lift_z || slope_need_z_travel) {
+    const Point first_point = path.first_point();
+    if (!m_last_pos_defined || m_last_pos.to_point() != first_point || m_need_change_layer_lift_z || slope_need_z_travel) {
         const bool _last_pos_undefined = !m_last_pos_defined;
-        gcode += this->travel_to(
-            path.first_point(),
-            path.role(),
-            "move to first " + description + " point",
-            sloped == nullptr ? DBL_MAX : get_sloped_z(sloped->slope_begin.z_ratio)
-        );
+        double z = DBL_MAX;
+        if (sloped != nullptr) {
+            z = get_sloped_z(sloped->slope_begin.z_ratio);
+        } else if (path.z_contoured) {
+            z = unscale_(path.first_point3().z()) + m_nominal_z;
+        }
+
+        gcode += this->travel_to(first_point, path.role(), "move to first " + description + " point", z);
         m_need_change_layer_lift_z = false;
         // Orca: force restore Z after unknown last pos
-        if (_last_pos_undefined && !slope_need_z_travel) {
+        if (_last_pos_undefined && !slope_need_z_travel && !path.z_contoured) {
             gcode += this->writer().travel_to_z(m_last_layer_z, "force restore Z after unknown last pos", true);
         }
     }
 
+    if (path.z_contoured) {
+        double current_z = m_writer.get_position().z();
+        double first_z = unscale_(path.first_point3().z()) + m_nominal_z;
+        if (GCodeFormatter::quantize_xyzf(first_z) != GCodeFormatter::quantize_xyzf(current_z)) {
+            gcode += m_writer.travel_to_z(first_z, "set Z for contouring", true);
+        }
+    }
+    if (m_last_path_z_contoured && !path.z_contoured && sloped == nullptr) {
+        double current_z = m_writer.get_position().z();
+        if (GCodeFormatter::quantize_xyzf(current_z) != GCodeFormatter::quantize_xyzf(m_nominal_z)) {
+            gcode += this->writer().travel_to_z(m_nominal_z, "reset Z after contouring", true);
+        }
+    }
 
     // if needed, write the gcode_label_objects_end then gcode_label_objects_start
     // should be already done by travel_to, but just in case
@@ -6149,10 +6189,11 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
             }
             // BBS: use G1 if not enable arc fitting or has no arc fitting result or in spiral_mode mode or we are doing sloped extrusion
             // Attention: G2 and G3 is not supported in spiral_mode mode
-            if (!m_config.enable_arc_fitting || path.polyline.fitting_result.empty() || m_config.spiral_mode || sloped != nullptr) {
+            if (!m_config.enable_arc_fitting || path.polyline.fitting_result.empty() || m_config.spiral_mode || sloped != nullptr || path.z_contoured) {
                 double path_length = 0.;
                 double total_length = sloped == nullptr ? 0. : path.polyline.length() * SCALING_FACTOR;
-                for (const Line& line : path.polyline.lines()) {
+
+                for (const Line3& line : path.polyline.lines()) {
                     std::string tempDescription = description;
                     const double line_length = line.length() * SCALING_FACTOR;
                     if (line_length < EPSILON)
@@ -6167,16 +6208,35 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                             tempDescription += Slic3r::format(" | Old Flow Value: %0.5f Length: %0.5f",oldE, line_length);
                         }
                     }
-                    if (sloped == nullptr) {
+                    if (path.z_contoured) {
+                        // ZAA: Z anti-aliased extrusion with variable Z per point
+                        Vec2d dest2d = this->point_to_gcode(line.b.to_point());
+                        coordf_t z_diff = unscale_(line.b.z());
+
+                        double extrusion_ratio = 1;
+                        if (path.role() != erIroning) {
+                            extrusion_ratio = (path.height + z_diff) / path.height;
+                        }
+
+                        double e = dE * extrusion_ratio;
+
+                        double z = m_nominal_z + z_diff;
+                        if (z < 0.1) {
+                            throw RuntimeError("GCode: very low z");
+                        }
+                        gcode += m_writer.extrude_to_xyz(Vec3d(dest2d.x(), dest2d.y(), z), e,
+                                                         GCodeWriter::full_gcode_comment ? tempDescription : "", path.is_force_no_extrusion());
+
+                    } else if (sloped == nullptr) {
                         // Normal extrusion
                         gcode += m_writer.extrude_to_xy(
-                            this->point_to_gcode(line.b),
+                            this->point_to_gcode(line.b.to_point()),
                             dE,
                             GCodeWriter::full_gcode_comment ? tempDescription : "", path.is_force_no_extrusion());
                     } else {
                         // Sloped extrusion
                         const auto [z_ratio, e_ratio] = sloped->interpolate(path_length / total_length);
-                        Vec2d dest2d = this->point_to_gcode(line.b);
+                        Vec2d dest2d = this->point_to_gcode(line.b.to_point());
                         Vec3d dest3d(dest2d(0), dest2d(1), get_sloped_z(z_ratio));
                         gcode += m_writer.extrude_to_xyz(
                             dest3d,
@@ -6195,7 +6255,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                         size_t end_index = fitting_result[fitting_index].end_point_index;
                         for (size_t point_index = start_index + 1; point_index < end_index + 1; point_index++) {
                             tempDescription = description;
-                            const Line line = Line(path.polyline.points[point_index - 1], path.polyline.points[point_index]);
+                            const Line line = Line(path.polyline.points[point_index - 1].to_point(), path.polyline.points[point_index].to_point());
                             const double line_length = line.length() * SCALING_FACTOR;
                             if (line_length < EPSILON)
                                 continue;
@@ -6257,9 +6317,9 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
             // point written takes the slope's end exactly. The unrounded polyline length drifted from that sum; a
             // missed end height left the next ramp segment a zero-length travel - a stray Z move and, without a
             // minimum travel, a retraction.
-            Vec2d prev_point = this->point_to_gcode_quantized(new_points[0].p);
+            Vec3d prev_point = this->point_to_gcode_quantized(new_points[0].p);
             for (size_t i = 1; i < new_points.size(); i++) {
-                const Vec2d point = this->point_to_gcode_quantized(new_points[i].p);
+                const Vec3d point = this->point_to_gcode_quantized(new_points[i].p);
                 const double line_length = (point - prev_point).norm();
                 if (line_length < EPSILON)
                     continue;
@@ -6268,7 +6328,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
             }
         }
         gcode += m_writer.set_speed(last_set_speed, "", comment);
-        Vec2d prev = this->point_to_gcode_quantized(new_points[0].p);
+        Vec3d prev            = this->point_to_gcode_quantized(new_points[0].p);
         bool pre_fan_enabled = false;
         bool cur_fan_enabled = false;
         if( m_enable_cooling_markers && enable_overhang_bridge_fan)
@@ -6282,7 +6342,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
             std::string tempDescription = description;
             const ProcessedPoint &processed_point = new_points[i];
             const ProcessedPoint &pre_processed_point = new_points[i-1];
-            Vec2d p = this->point_to_gcode_quantized(processed_point.p);
+            Vec3d                 p                   = this->point_to_gcode_quantized(processed_point.p);
             if (m_enable_cooling_markers) {
                 if (enable_overhang_bridge_fan) {
                     cur_fan_enabled = check_overhang_fan(processed_point.overlap, path.role());
@@ -6366,9 +6426,26 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
             }
             // Protype: pass the no-extrusion flag like the constant-speed branch above. extrude_to_xyz() has no
             // zero-dE guard, so a travel written as a sloped path got an E0 on every point.
-            if (sloped == nullptr) {
+            if (path.z_contoured) {
+                Vec2d    dest2d = p.head<2>();
+                coordf_t z_diff = unscale_(processed_point.p.z());
+
+                double extrusion_ratio = 1;
+                if (path.role() != erIroning) {
+                    extrusion_ratio = (path.height + z_diff) / path.height;
+                }
+
+                double e = dE * extrusion_ratio;
+
+                double z = m_nominal_z + z_diff;
+                if (z < 0.1) {
+                    throw RuntimeError("GCode: very low z");
+                }
+                gcode += m_writer.extrude_to_xyz(Vec3d(dest2d.x(), dest2d.y(), z), e,
+                                                 GCodeWriter::full_gcode_comment ? tempDescription : "", path.is_force_no_extrusion());
+            } else if (sloped == nullptr) {
                 // Normal extrusion
-                gcode += m_writer.extrude_to_xy(p, dE, GCodeWriter::full_gcode_comment ? tempDescription : "", path.is_force_no_extrusion());
+                gcode += m_writer.extrude_to_xy(p.head<2>(), dE, GCodeWriter::full_gcode_comment ? tempDescription : "", path.is_force_no_extrusion());
             } else {
                 // Sloped extrusion
                 const auto [z_ratio, e_ratio] = sloped->interpolate(path_length / total_length);
@@ -6388,7 +6465,8 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
       m_last_notgapfill_extrusion_role = path.role();
     }
 
-    this->set_last_pos(path.last_point());
+    m_last_path_z_contoured = path.z_contoured;
+    this->set_last_pos(path.last_point3());
     return gcode;
 }
 
@@ -6413,8 +6491,37 @@ std::string GCode::_extrude_fan_painted(const ExtrusionPath &path, const std::ve
         const ExtrusionPathSloped *sloped       = dynamic_cast<const ExtrusionPathSloped*>(&path);
         const double               total_length = path.polyline.length();
         double                     done_length  = 0.;
+        size_t                     source_idx   = 0;
+        Point3                     last_point   = path.first_point3();
         for (size_t i = 0; i < spans.size(); ++ i) {
-            Polyline     polyline(spans[i].points);
+            Polyline3 polyline;
+            if (path.z_contoured) {
+                // Fan paint splits in XY and keeps each original vertex in traversal order.
+                // Restore its Z and interpolate only the new points at paint boundaries.
+                const Points3 &source = path.polyline.points;
+                Points3 points{last_point};
+                for (size_t j = 1; j < spans[i].points.size(); ++j) {
+                    const Point &xy = spans[i].points[j];
+                    while (source_idx + 1 < source.size() && source[source_idx + 1].to_point() == source[source_idx].to_point())
+                        points.push_back(source[++source_idx]);
+                    const Point3 &a = source[source_idx];
+                    const Point3 &b = source.at(source_idx + 1);
+                    if (xy == b.to_point()) {
+                        points.push_back(b);
+                        ++source_idx;
+                    } else {
+                        const Vec2d ab = (b.to_point() - a.to_point()).cast<double>();
+                        const double t = std::clamp((xy - a.to_point()).cast<double>().dot(ab) / ab.squaredNorm(), 0., 1.);
+                        points.emplace_back(xy, coord_t(std::lround(lerp(double(a.z()), double(b.z()), t))));
+                    }
+                }
+                if (i + 1 == spans.size())
+                    points.insert(points.end(), source.begin() + source_idx + 1, source.end());
+                last_point = points.back();
+                polyline.points = std::move(points);
+            } else {
+                polyline.points = to_points3(spans[i].points);
+            }
             const double length = polyline.length();
             // Adaptive pressure advance is evaluated once per path, on its first run.
             if (i > 0)
@@ -7155,6 +7262,13 @@ Vec2d GCode::point_to_gcode(const Point &point) const
     return unscale(point) + m_origin - extruder_offset;
 }
 
+Vec3d GCode::point_to_gcode(const Point3& point) const
+{
+    Vec2d extruder_offset = EXTRUDER_CONFIG(extruder_offset);
+    Vec2d xy              = unscale(point.to_point()) + m_origin - extruder_offset;
+    return Vec3d(xy.x(), xy.y(), unscale_(point.z()));
+}
+
 // convert a model-space scaled point into G-code coordinates
 Point GCode::gcode_to_point(const Vec2d &point) const
 {
@@ -7172,6 +7286,11 @@ Vec2d GCode::point_to_gcode_quantized(const Point& point) const
     return { GCodeFormatter::quantize_xyzf(p.x()), GCodeFormatter::quantize_xyzf(p.y()) };
 }
 
+Vec3d GCode::point_to_gcode_quantized(const Point3& point) const
+{
+    Vec3d p = this->point_to_gcode(point);
+    return {GCodeFormatter::quantize_xyzf(p.x()), GCodeFormatter::quantize_xyzf(p.y()), GCodeFormatter::quantize_xyzf(p.z())};
+}
 
 // Goes through by_region std::vector and returns reference to a subvector of entities, that are to be printed
 // during infill/perimeter wiping, or normally (depends on wiping_entities parameter)
