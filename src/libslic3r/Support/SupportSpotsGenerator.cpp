@@ -154,12 +154,17 @@ void estimate_malformations(LayerPtrs &layers, const Params &params)
         std::vector<ExtrusionLine>           current_layer_lines;
         for (const LayerRegion *layer_region : l->regions()) {
             for (const ExtrusionEntity *extrusion : layer_region->perimeters.flatten().entities) {
-                if (extrusion->role() != Slic3r::erExternalPerimeter)
+                const auto *arc = dynamic_cast<const ExtrusionLoopArc*>(extrusion);
+                if (!arc && extrusion->role() != erExternalPerimeter)
                     continue;
 
                 Points extrusion_pts;
-                extrusion->collect_points(extrusion_pts);
-                float flow_width       = get_flow_width(layer_region, extrusion->role());
+                // Protype: all subpaths belong to the external wall, including leading overhangs.
+                if (arc)
+                    extrusion_pts = arc->as_polyline().points;
+                else
+                    extrusion->collect_points(extrusion_pts);
+                float flow_width       = get_flow_width(layer_region, erExternalPerimeter);
                 auto  annotated_points = estimate_points_properties<true, true, false, false>(extrusion_pts,
                                                                                                                  prev_layer_lines,
                                                                                                                  flow_width,

@@ -96,6 +96,7 @@ struct PrintObjectSeamData
     Slic3r::deque<SeamPlacerImpl::Perimeter> perimeters;
     std::vector<SeamPlacerImpl::SeamCandidate> points;
     std::unique_ptr<SeamCandidatesTree> points_tree;
+    bool has_loop_arcs = false;
   };
   // Map of PrintObjects (PO) -> vector of layers of PO -> vector of perimeter
   std::vector<LayerSeams> layers;

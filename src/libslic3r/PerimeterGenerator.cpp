@@ -148,28 +148,30 @@ public:
         return {s, i, p, late};
     }
 
-    // Protype: search only edges inside the arc-length window; it may straddle the origin.
-    WallCut project(const Point &p, double lo, double hi) const {
+    // Protype: return an unwrapped coordinate in [lo, hi], spanning at most one turn.
+    double project_offset(const Point &p, double lo, double hi) const {
         double best_squared = std::numeric_limits<double>::max();
-        double best_offset = 0.;
-        auto search = [&](double from, double to) {
+        double best_offset = lo;
+        auto search = [&](double from, double to, double turn) {
             for (size_t i = edge_at(from); i + 1 < points.size() && offsets[i] <= to; ++i) {
-                double len = offsets[i + 1] - offsets[i];
-                if (len == 0.) continue;
-                Vec2d unit = (points[i + 1] - points[i]).cast<double>() / len;
-                Vec2d delta = (p - points[i]).cast<double>();
-                double along = std::clamp(delta.dot(unit), std::max(0., from - offsets[i]), std::min(len, to - offsets[i]));
-                double squared = (delta - along * unit).squaredNorm();
+                const double len = offsets[i + 1] - offsets[i];
+                const Vec2d unit = (points[i + 1] - points[i]).cast<double>() / len;
+                const Vec2d delta = (p - points[i]).cast<double>();
+                const double along = std::clamp(delta.dot(unit),
+                    std::clamp(from - offsets[i], 0., len), std::clamp(to - offsets[i], 0., len));
+                const double squared = (delta - along * unit).squaredNorm();
                 if (squared < best_squared) {
                     best_squared = squared;
-                    best_offset = offsets[i] + along;
+                    best_offset = turn + offsets[i] + along;
                 }
             }
         };
-        if (lo < 0.) search(lo + length(), length());
-        search(std::max(lo, 0.), std::min(hi, length()));
-        if (hi > length()) search(0., hi - length());
-        return at(wrap(best_offset), false);
+        const double start = wrap(lo);
+        const double end = start + (hi - lo);
+        search(start, std::min(end, length()), lo - start);
+        if (end > length())
+            search(0., std::min(end - length(), length()), lo - start + length());
+        return std::clamp(best_offset, lo, hi);
     }
 
 private:
@@ -272,21 +274,29 @@ static AutoWallPlan auto_wall_plan(const PerimeterGenerator &perimeter_generator
     // Protype: a threaded contour can have many clipped pieces. Locate their ends on the
     // original edges without rescanning the entire contour for each piece.
     const AABBTreeLines::LinesDistancer<Line> edges(centerline.lines());
+    auto nominal_offset = [&](const Point &point) {
+        const auto [distance, edge, foot] = edges.distance_from_lines_extra<false>(point);
+        return ring.vertex_offset(edge) + (foot - centerline.points[edge].cast<double>()).norm();
+    };
     std::vector<WallInterval> raw;
     for (const Polyline &piece : pieces) {
         const double span = piece.length();
         if (span == 0.) continue;
         if (span >= length) return plan;
-        // Protype: Clipper may reverse a piece. Its first nonzero edge identifies both
-        // the matching nominal edge and the direction, even when the two ends straddle zero.
-        const Point &a = piece.first_point();
-        auto next = std::find_if(piece.points.begin(), piece.points.end(), [&](const Point &p) { return p != a; });
-        const Vec2d delta = (*next - a).cast<double>();
-        const size_t edge = std::get<1>(edges.distance_from_lines_extra<false>(lerp(a, *next, 0.5)));
-        const bool forward = delta.dot((centerline.points[edge + 1] - centerline.points[edge]).cast<double>()) >= 0.;
-        const auto [distance, index, foot] = edges.distance_from_lines_extra<false>(forward ? a : piece.last_point());
-        const double start = ring.vertex_offset(index) + (foot - centerline.points[index].cast<double>()).norm();
-        add_circular_interval(raw, ring, start, span);
+        // Protype: Clipper can reverse a piece at a corner. Match its entire circular span.
+        const double a = nominal_offset(piece.first_point()), b = nominal_offset(piece.last_point());
+        const double forward_error = std::abs(ring.wrap(b - a) - span);
+        const double reverse_error = std::abs(ring.wrap(a - b) - span);
+        bool forward = forward_error < reverse_error;
+        // Protype: a half-turn fits both ways within the rounding of the two clipped ends.
+        if (std::abs(forward_error - reverse_error) <= 2.) {
+            const Point mid = WallMeasure(piece.points).at(span * 0.5, false).point;
+            auto midpoint_error = [&](double start) {
+                return (ring.at(ring.wrap(start + span * 0.5), false).point - mid).cast<double>().squaredNorm();
+            };
+            forward = midpoint_error(a) <= midpoint_error(b);
+        }
+        add_circular_interval(raw, ring, forward ? a : b, span);
     }
     merge_wall_intervals(raw);
 
@@ -349,21 +359,12 @@ static void mark_auto_external_overhangs(const PerimeterGenerator &perimeter_gen
         loop.auto_wall = auto_wall_plan(perimeter_generator, loop.polygon.split_at_first_point());
 }
 
-// Protype: Whether loop's own wall overhangs - only an external loop (depth 0) can; an inner ring
-// answers false here and gets its flag elsewhere instead: a contour ring inherits its root contour's
-// decision in mark_auto_contour_stack(), a hole ring takes the OR over its own subtree in
-// mark_auto_hole_stack().
-static bool external_loop_overhangs(const PerimeterGeneratorLoop &loop)
-{
-    return loop.is_external() && loop.auto_overhangs();
-}
-
 // Protype: Auto wall sequence for the classic generator. A hole's stack runs from its external loop, a leaf of
 // the hole tree, down to the deepest hole loop; the children of a hole are holes (see the nesting in
-// process_classic()). Returns whether this hole subtree has an overhanging external wall.
+// process_classic()). Only a whole-late external leaf reverses its ancestor rings.
 static bool mark_auto_hole_stack(PerimeterGeneratorLoop &hole)
 {
-    bool overhangs = external_loop_overhangs(hole);
+    bool overhangs = hole.auto_wall.mode == AutoWallPlan::WholeLate;
     for (PerimeterGeneratorLoop &child : hole.children)
         overhangs = mark_auto_hole_stack(child) || overhangs;
     hole.outer_first = !overhangs;
@@ -391,7 +392,7 @@ static void mark_auto_wall_sequence(PerimeterGeneratorLoops &loops)
 {
     for (PerimeterGeneratorLoop &contour : loops) {
         assert(contour.is_contour);
-        mark_auto_contour_stack(contour, external_loop_overhangs(contour));
+        mark_auto_contour_stack(contour, contour.auto_wall.mode == AutoWallPlan::WholeLate);
     }
 }
 
@@ -437,10 +438,11 @@ static Polygons precise_outer_wall_strips(const PerimeterGeneratorLoops &contour
 struct PendingWallSplit {
     const AutoWallPlan    *plan;
     const ExtrusionLoop   *loop;
-    const ExtrusionEntity *anchor;
+    const ExtrusionEntity *early_before;
+    const ExtrusionEntity *late_after;
 };
 
-static void split_finished_wall(const PendingWallSplit &split, ExtrusionEntityCollection &early, ExtrusionEntityCollection &late)
+static void split_finished_wall(const PendingWallSplit &split, bool has_fuzzy_skin, ExtrusionEntityCollection &early, ExtrusionEntityCollection &late)
 {
     const ExtrusionLoop &loop = *split.loop;
     const AutoWallPlan &plan = *split.plan;
@@ -461,27 +463,43 @@ static void split_finished_wall(const PendingWallSplit &split, ExtrusionEntityCo
     const WallMeasure finished(points);
     const double total = finished.length();
     const bool reversed = (Polygon::area(points) < 0.) != (Polygon::area(plan.nominal.points) < 0.);
-    const double origin = nominal.project(points.front(), 0., nominal.length()).offset;
-    struct Target { double expected; const WallCut *cut; };
+    const double direction = reversed ? -1. : 1.;
+    const double origin = nominal.project_offset(points.front(), 0., nominal.length());
+    struct Target { double offset; const WallCut *cut; };
     std::vector<Target> targets;
-    for (const WallCut &cut : plan.cuts) {
-        const double distance = reversed ? origin - cut.offset : cut.offset - origin;
-        targets.push_back({nominal.wrap(distance) / nominal.length() * total, &cut});
-    }
-    std::sort(targets.begin(), targets.end(), [](auto a, auto b) { return a.expected < b.expected; });
+    for (const WallCut &cut : plan.cuts)
+        targets.push_back({nominal.wrap(direction * (cut.offset - origin)), &cut});
+    std::sort(targets.begin(), targets.end(), [](auto a, auto b) { return a.offset < b.offset; });
 
-    // Protype: reorientation may rotate the start as well as reverse traversal. Neighbouring
-    // cut windows are disjoint, so even heavily fuzzed walls keep their circular cut order.
+    // Protype: follow nominal progress edge by edge. Painted fuzz can add most of its
+    // length on just one face, so accumulated finished length cannot predict a cut.
     std::vector<WallCut> cuts;
-    for (size_t i = 0; i < targets.size(); ++i) {
-        const Target &target = targets[i];
-        const double prev = i ? targets[i - 1].expected : targets.back().expected - total;
-        const double next = i + 1 < targets.size() ? targets[i + 1].expected : targets.front().expected + total;
-        const double lo = target.expected - std::min(0.05 * total, 0.49 * (target.expected - prev));
-        const double hi = target.expected + std::min(0.05 * total, 0.49 * (next - target.expected));
-        WallCut mapped = finished.project(target.cut->point, lo, hi);
-        mapped.late_after = target.cut->late_after != reversed;
-        cuts.push_back(mapped);
+    auto target = targets.begin();
+    double progress = 0.;
+    for (size_t edge = 0; edge < edge_paths.size() && target != targets.end(); ++edge) {
+        const double begin = finished.vertex_offset(edge);
+        const double span = finished.vertex_offset(edge + 1) - begin;
+        double next = nominal.length();
+        if (edge + 1 < edge_paths.size()) {
+            // Allow for a rounded corner and lateral displacement, but stay on this pass.
+            const double limit = std::min(next, progress + 2. * span + scale_(edge_paths[edge]->width));
+            const double a = origin + direction * progress, b = origin + direction * limit;
+            const double foot = nominal.project_offset(points[edge + 1], std::min(a, b), std::max(a, b));
+            next = std::clamp(direction * (foot - origin), progress, limit);
+        }
+        while (target != targets.end() && target->offset <= next) {
+            const double fraction = next > progress ? (target->offset - progress) / (next - progress) : 0.;
+            const bool late = target->cut->late_after != reversed;
+            const double projection = finished.project_offset(target->cut->point, begin, finished.vertex_offset(edge + 1));
+            WallCut cut = finished.at(finished.wrap(projection), late);
+            // Protype: a smooth span on a painted loop still contains the exact nominal cut.
+            // Only interpolate when the matched edge is displaced beyond coordinate rounding.
+            if (has_fuzzy_skin && (cut.point - target->cut->point).cast<double>().squaredNorm() > 2.)
+                cut = finished.at(finished.wrap(begin + fraction * span), late);
+            cuts.push_back(cut);
+            ++target;
+        }
+        progress = next;
     }
     std::sort(cuts.begin(), cuts.end(), [](auto &a, auto &b) { return a.offset < b.offset; });
 
@@ -501,16 +519,18 @@ static void split_finished_wall(const PendingWallSplit &split, ExtrusionEntityCo
     }
 }
 
-static void apply_wall_splits(ExtrusionEntityCollection &collection, const std::vector<PendingWallSplit> &pending)
+static void apply_wall_splits(ExtrusionEntityCollection &collection, const std::vector<PendingWallSplit> &pending, bool has_fuzzy_skin)
 {
     if (pending.empty()) return;
-    std::unordered_map<const ExtrusionEntity*, ExtrusionEntityCollection> before, replacements;
+    std::unordered_map<const ExtrusionEntity*, ExtrusionEntityCollection> before, after;
+    std::unordered_set<const ExtrusionEntity*> replaced;
     for (const PendingWallSplit &split : pending) {
         ExtrusionEntityCollection early, late;
-        split_finished_wall(split, early, late);
+        split_finished_wall(split, has_fuzzy_skin, early, late);
         if (!early.empty() && !late.empty()) {
-            before[split.anchor].append(std::move(early.entities));
-            replacements[split.loop].append(std::move(late.entities));
+            before[split.early_before].append(std::move(early.entities));
+            after[split.late_after].append(std::move(late.entities));
+            replaced.insert(split.loop);
         }
     }
 
@@ -518,19 +538,19 @@ static void apply_wall_splits(ExtrusionEntityCollection &collection, const std::
     for (ExtrusionEntity *&entity : collection.entities) {
         auto insert = before.find(entity);
         if (insert != before.end()) result.append(std::move(insert->second.entities));
-        auto replace = replacements.find(entity);
-        if (replace == replacements.end()) {
+        auto tail = after.find(entity);
+        if (replaced.count(entity) == 0) {
             result.entities.push_back(entity);
             entity = nullptr;
-        } else
-            result.append(std::move(replace->second.entities));
+        }
+        if (tail != after.end()) result.append(std::move(tail->second.entities));
     }
     result.entities.swap(collection.entities);
 }
 
 static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perimeter_generator, const PerimeterGeneratorLoops &loops, ThickPolylines &thin_walls,
     bool &steep_overhang_contour, bool &steep_overhang_hole, std::vector<PendingWallSplit> &pending,
-    const ExtrusionEntity *hole_anchor = nullptr)
+    const ExtrusionEntity *hole_anchor = nullptr, bool hole_outer_first = true)
 {
     // loops is an arrayref of ::Loop objects
     // turn each one into an ExtrusionLoop object
@@ -681,17 +701,21 @@ static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perime
             const PerimeterGeneratorLoop &loop = loops[idx.first];
             assert(thin_walls.empty());
             ExtrusionLoop *eloop = static_cast<ExtrusionLoop*>(coll.entities[idx.first]);
-            // Protype: a hole tree prints its highest inner ring first; siblings share that anchor.
+            // Protype: sibling holes share their highest ring. Whole-late leaves place
+            // that ring before the leaves; otherwise it follows the entire subtree.
             const ExtrusionEntity *anchor = loop.is_contour ? nullptr : hole_anchor;
-            if (!loop.is_contour && !loop.is_external() && !anchor)
+            bool outer_first = hole_outer_first;
+            if (!loop.is_contour && !loop.is_external() && !anchor) {
                 anchor = eloop;
+                outer_first = loop.outer_first;
+            }
             ExtrusionEntityCollection children = traverse_loops(perimeter_generator, loop.children, thin_walls,
-                steep_overhang_contour, steep_overhang_hole, pending, anchor);
+                steep_overhang_contour, steep_overhang_hole, pending, anchor, outer_first);
             if (loop.auto_wall.mode == AutoWallPlan::Split) {
-                if (loop.is_contour && !loop.is_internal_contour())
-                    anchor = children.entities.empty() ? nullptr : children.entities.front();
-                if (anchor)
-                    pending.push_back({&loop.auto_wall, eloop, anchor});
+                if (loop.is_contour && !loop.is_internal_contour() && !children.empty())
+                    pending.push_back({&loop.auto_wall, eloop, eloop, children.entities.back()});
+                else if (anchor)
+                    pending.push_back({&loop.auto_wall, eloop, outer_first ? eloop : anchor, outer_first ? anchor : eloop});
             }
             out.entities.reserve(out.entities.size() + children.entities.size() + 1);
             coll.entities[idx.first] = nullptr;
@@ -798,8 +822,9 @@ struct PerimeterGeneratorArachneExtrusion
     Arachne::ExtrusionLine* extrusion = nullptr;
     // Indicates if closed ExtrusionLine is a contour or a hole. Used it only when ExtrusionLine is a closed loop.
     bool is_contour = false;
-    // Protype: an open line can emit several entities; its first one anchors the early arcs.
+    // Protype: a disconnected open line can emit several entities.
     const ExtrusionEntity *first_entity = nullptr;
+    const ExtrusionEntity *last_entity = nullptr;
 };
 
 static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& perimeter_generator, std::vector<PerimeterGeneratorArachneExtrusion>& pg_extrusions,
@@ -961,6 +986,8 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
             if (extrusion->is_closed) {
                 ExtrusionLoop extrusion_loop(std::move(paths), pg_extrusion.is_contour ? elrDefault : elrHole);
                 extrusion_loop.make_counter_clockwise();
+                if (track_entities)
+                    extrusion_loop.inset_idx = extrusion->inset_idx;
                 // TODO: it seems in practice that ExtrusionLoops occasionally have significantly disconnected paths,
                 // triggering the asserts below. Is this a problem?
                 for (auto it = std::next(extrusion_loop.paths.begin()); it != extrusion_loop.paths.end(); ++it) {
@@ -993,8 +1020,10 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
                 extrusion_coll.append(ExtrusionMultiPath(std::move(multi_path)));
             }
         }
-        if (track_entities && first < extrusion_coll.entities.size())
+        if (track_entities && first < extrusion_coll.entities.size()) {
             pg_extrusion.first_entity = extrusion_coll.entities[first];
+            pg_extrusion.last_entity = extrusion_coll.entities.back();
+        }
     }
 
     return extrusion_coll;
@@ -1902,7 +1931,7 @@ void PerimeterGenerator::process_classic()
                                     this->config->overhang_reverse_internal_only && wall_direction == WallDirection::Auto);
             }
 
-            apply_wall_splits(entities, pending);
+            apply_wall_splits(entities, pending, has_fuzzy_skin);
 
             // if brim will be printed, reverse the order of perimeters so that
             // we continue inwards after having finished the brim
@@ -2556,9 +2585,9 @@ struct ArachneWallStack {
 using ArachneSplitStacks = std::unordered_map<const Arachne::ExtrusionLine*, ArachneWallStack>;
 
 // Protype: Auto wall sequence for Arachne. `constraints` come from getRegionOrder(outer_to_inner = true), so a
-// pair of even lines always runs from a wall to the next wall inside it. The stack behind an overhanging
-// external wall is every even line reachable inward through those pairs; its pairs are flipped so the stack
-// prints inner walls first.
+// pair of even lines always runs from a wall to the next wall inside it. Only whole-late seeds flip
+// their reachable even pairs. Split seeds retain the outer-first constraints and delay their late
+// arcs until after the reachable inner lines, including adjacent odd lines (sinks in this graph).
 //
 // Acyclicity: the mark (in_overhanging_stack) spreads along exactly the pairs that go on to get flipped, so a
 // marked `before` always has a marked `after` too - the marked set is closed inward. Within it, flipped pairs
@@ -2587,32 +2616,33 @@ static Arachne::WallToolPaths::ExtrusionLineSet flip_overhanging_wall_stacks(
         if (plan.mode == AutoWallPlan::Flat) continue;
         if (plan.mode == AutoWallPlan::Split && line->is_closed)
             splits[line].plan = std::move(plan);
-        if (in_overhanging_stack.insert(line).second)
+        else if (in_overhanging_stack.insert(line).second)
             to_visit.push_back(line);
     }
     // No overhanging seed anywhere on this layer: nothing to flip, so every pair below would keep its
     // `before` unchanged. Skip building the neighbour multimap and return the constraints as they are.
-    if (to_visit.empty())
+    if (to_visit.empty() && splits.empty())
         return constraints;
 
     std::unordered_multimap<const Arachne::ExtrusionLine *, const Arachne::ExtrusionLine *> inner_neighbours;
     for (const auto &[outer, inner] : constraints)
-        if (!outer->is_odd && !inner->is_odd)
-            inner_neighbours.emplace(outer, inner);
+        inner_neighbours.emplace(outer, inner);
 
-    auto visit_inner = [&](std::vector<const Arachne::ExtrusionLine*> stack, ArachneLines &visited) {
+    auto visit_inner = [&](std::vector<const Arachne::ExtrusionLine*> stack, ArachneLines &visited, bool include_odd) {
         while (!stack.empty()) {
             const auto *line = stack.back();
             stack.pop_back();
             const auto [first, last] = inner_neighbours.equal_range(line);
             for (auto it = first; it != last; ++it)
-                if (visited.insert(it->second).second)
+                if ((include_odd || !it->second->is_odd) && visited.insert(it->second).second)
                     stack.push_back(it->second);
         }
     };
-    visit_inner(std::move(to_visit), in_overhanging_stack);
+    visit_inner(std::move(to_visit), in_overhanging_stack, false);
     for (auto &[line, split] : splits)
-        visit_inner({line}, split.inner);
+        visit_inner({line}, split.inner, true);
+
+    if (in_overhanging_stack.empty()) return constraints;
 
     Arachne::WallToolPaths::ExtrusionLineSet flipped;
     for (const auto &[before, after] : constraints) {
@@ -2626,7 +2656,7 @@ static Arachne::WallToolPaths::ExtrusionLineSet flip_overhanging_wall_stacks(
 // sharing an anchor, independently of the order of the graph's hash tables.
 static void split_arachne_walls(ExtrusionEntityCollection &collection,
                                 const std::vector<PerimeterGeneratorArachneExtrusion> &ordered,
-                                const ArachneSplitStacks &splits)
+                                const ArachneSplitStacks &splits, bool has_fuzzy_skin)
 {
     if (splits.empty()) return;
     std::vector<PendingWallSplit> pending;
@@ -2635,13 +2665,17 @@ static void split_arachne_walls(ExtrusionEntityCollection &collection,
         if (stack == splits.end()) continue;
         const auto *loop = dynamic_cast<const ExtrusionLoop*>(outer->first_entity);
         if (!loop) continue;
-        const auto anchor = std::find_if(ordered.begin(), outer, [&](const auto &candidate) {
+        auto in_stack = [&](const auto &candidate) {
             return candidate.first_entity && stack->second.inner.count(candidate.extrusion);
-        });
-        if (anchor != outer)
-            pending.push_back({&stack->second.plan, loop, anchor->first_entity});
+        };
+        const auto last = std::find_if(ordered.rbegin(), ordered.rend(), in_stack);
+        if (last == ordered.rend()) continue;
+        // Protype: a shared inner line may precede this seed if another stack was flipped.
+        const auto first = std::find_if(ordered.begin(), outer, in_stack);
+        pending.push_back({&stack->second.plan, loop, first->first_entity,
+                           last.base() > outer ? last->last_entity : loop});
     }
-    apply_wall_splits(collection, pending);
+    apply_wall_splits(collection, pending, has_fuzzy_skin);
 }
 
 // Protype: precise_outer_wall under Auto, Arachne. Arachne builds every wall of an island in one pass and moves the
@@ -3059,7 +3093,7 @@ void PerimeterGenerator::process_arachne()
                                     // Reverse internal only if the wall direction is auto
                                     this->config->overhang_reverse_internal_only && wall_direction == WallDirection::Auto);
             }
-            split_arachne_walls(extrusion_coll, ordered_extrusions, splits);
+            split_arachne_walls(extrusion_coll, ordered_extrusions, splits, has_fuzzy_skin);
             this->loops->append(extrusion_coll);
         }
 
