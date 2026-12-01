@@ -403,12 +403,18 @@ struct GlobalModelInfo {
 ;
 
 //Extract perimeter polygons of the given layer
-Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerRegion*> &corresponding_regions_out) {
+Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerRegion*> &corresponding_regions_out, bool &layer_has_arcs) {
   Polygons polygons;
   for (const LayerRegion *layer_region : layer->regions()) {
     for (const ExtrusionEntity *ex_entity : layer_region->perimeters.entities) {
       if (ex_entity->is_collection()) { //collection of inner, outer, and overhang perimeters
+        bool has_loop_arcs = false;
         for (const ExtrusionEntity *perimeter : static_cast<const ExtrusionEntityCollection*>(ex_entity)->entities) {
+          // Protype: open arcs have fixed endpoints and cannot supply a seam polygon.
+          if (dynamic_cast<const ExtrusionLoopArc*>(perimeter)) {
+            layer_has_arcs = has_loop_arcs = true;
+            continue;
+          }
           ExtrusionRole role = perimeter->role();
           if (perimeter->is_loop()) {
             for (const ExtrusionPath &path : static_cast<const ExtrusionLoop*>(perimeter)->paths) {
@@ -425,12 +431,14 @@ Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerR
             corresponding_regions_out.push_back(layer_region);
           }
         }
-        if (polygons.empty()) {
+        if (polygons.empty() && !has_loop_arcs) {
           Points p;
           ex_entity->collect_points(p);
           polygons.emplace_back(std::move(p));
           corresponding_regions_out.push_back(layer_region);
         }
+      } else if (dynamic_cast<const ExtrusionLoopArc*>(ex_entity)) {
+        layer_has_arcs = true;
       } else {
         Points p;
         ex_entity->collect_points(p);
@@ -440,7 +448,7 @@ Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerR
     }
   }
 
-  if (polygons.empty()) { // If there are no perimeter polygons for whatever reason (disabled perimeters .. ) insert dummy point
+  if (polygons.empty() && !layer_has_arcs) { // If there are no perimeter polygons for whatever reason (disabled perimeters .. ) insert dummy point
     // it is easier than checking everywhere if the layer is not emtpy, no seam will be placed to this layer anyway
     polygons.emplace_back(Points{ { 0, 0 } });
     corresponding_regions_out.push_back(nullptr);
@@ -1021,7 +1029,7 @@ void SeamPlacer::gather_seam_candidates(const PrintObject *po, const SeamPlacerI
                         auto unscaled_z = layer->slice_z;
                         std::vector<const LayerRegion*> regions;
                         //NOTE corresponding region ptr may be null, if the layer has zero perimeters
-                        Polygons polygons = extract_perimeter_polygons(layer, regions);
+                        Polygons polygons = extract_perimeter_polygons(layer, regions, layer_seams.has_loop_arcs);
                         for (size_t poly_index = 0; poly_index < polygons.size(); ++poly_index) {
                           process_perimeter_polygon(polygons[poly_index], unscaled_z,
                                                     regions[poly_index], global_model_info, layer_seams);
@@ -1113,6 +1121,7 @@ std::optional<std::pair<size_t, size_t>> SeamPlacer::find_next_seam_in_layer(
     const size_t layer_idx, const float max_distance,
     const SeamPlacerImpl::SeamComparator &comparator) const {
   using namespace SeamPlacerImpl;
+  if (layers[layer_idx].points.empty()) return {};
   std::vector<size_t> nearby_points_indices = find_nearby_points(*layers[layer_idx].points_tree, projected_position,
                                                                  max_distance);
 
@@ -1194,6 +1203,12 @@ std::vector<std::pair<size_t, size_t>> SeamPlacer::find_seam_string(const PrintO
       if (next_layer < 0) {
         break;
       }
+    }
+    // Protype: a layer made entirely of open arcs has no seam to add to the string.
+    if (layers[next_layer].has_loop_arcs && layers[next_layer].points.empty() &&
+        (comparator.setup == spAligned || comparator.setup == spAlignedBack)) {
+      next_layer += step;
+      continue;
     }
     float max_distance = SeamPlacer::seam_align_tolerable_dist_factor *
                          layers[start_seam.first].points[start_seam.second].perimeter.flow_width;
@@ -1517,6 +1532,13 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
   const PrintObjectSeamData::LayerSeams &layer_perimeters =
       m_seam_per_object.find(layer->object())->second.layers[layer_index];
 
+  // Protype: only inner loops reach here on an arc-only layer. Start them near the nozzle
+  // without introducing a synthetic seam candidate into neighbouring layers' alignment.
+  if (layer_perimeters.points.empty()) {
+    loop.split_at(last_pos, false);
+    return;
+  }
+
   // Find the closest perimeter in the SeamPlacer to this loop.
   // Repeat search until two consecutive points of the loop are found, that result in the same closest_perimeter
   // This is beacuse with arachne, T-Junctions may exist and sometimes the wrong perimeter was chosen
@@ -1537,6 +1559,21 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
       } else {
         break;
       }
+    }
+  }
+
+  // Protype: the nearest candidate on a mixed layer may belong to another island.
+  // Measure from the candidate to the actual loop, including the interior of long edges.
+  if (layer_perimeters.has_loop_arcs &&
+      (loop.inset_idx > 0 || std::any_of(loop.paths.begin(), loop.paths.end(),
+          [](const ExtrusionPath &path) { return path.role() == erPerimeter; }))) {
+    const Vec3f &candidate = layer_perimeters.points[closest_perimeter_point_index].position;
+    const Point p = Point::new_scale(candidate.x(), candidate.y());
+    const auto closest = loop.get_closest_path_and_point(p, false);
+    const double reach = scale_(3. * loop.paths[closest.path_idx].width);
+    if ((closest.foot_pt - p).cast<double>().squaredNorm() > reach * reach) {
+      loop.split_at(last_pos, false);
+      return;
     }
   }
 
