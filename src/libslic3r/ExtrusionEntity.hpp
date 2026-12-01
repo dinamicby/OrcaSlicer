@@ -387,6 +387,28 @@ private:
     bool m_can_reverse = true;
 };
 
+// Protype: one oriented open arc of an Auto external loop, after fuzzy skin and role splitting.
+class ExtrusionLoopArc final : public ExtrusionMultiPath
+{
+public:
+    double            loop_length;
+    ExtrusionLoopRole loop_role;
+    bool              late;
+
+    ExtrusionLoopArc(double length, ExtrusionLoopRole role, bool late)
+        : loop_length(length), loop_role(role), late(late) { inset_idx = 0; }
+    ExtrusionLoopArc(const ExtrusionLoopArc &rhs)
+        : ExtrusionMultiPath(rhs), loop_length(rhs.loop_length), loop_role(rhs.loop_role), late(rhs.late) { inset_idx = 0; }
+    ExtrusionLoopArc(ExtrusionLoopArc &&rhs)
+        : ExtrusionMultiPath(std::move(rhs)), loop_length(rhs.loop_length), loop_role(rhs.loop_role), late(rhs.late) { inset_idx = 0; }
+    ExtrusionLoopArc &operator=(const ExtrusionLoopArc &) = default;
+    ExtrusionLoopArc &operator=(ExtrusionLoopArc &&) = default;
+    bool can_reverse() const override { return false; }
+    void reverse() override {}
+    ExtrusionEntity *clone() const override { return new ExtrusionLoopArc(*this); }
+    ExtrusionEntity *clone_move() override { return new ExtrusionLoopArc(std::move(*this)); }
+};
+
 // Single continuous extrusion loop, possibly with varying extrusion thickness, extrusion height or bridging / non bridging.
 class ExtrusionLoop : public ExtrusionEntity
 {

@@ -4958,6 +4958,20 @@ static std::unique_ptr<EdgeGrid::Grid> calculate_layer_edge_grid(const Layer& la
     return out;
 }
 
+// Protype: both a complete loop and its open arcs use the original loop size for the speed threshold.
+static double small_perimeter_speed(const FullPrintConfig &config, double loop_length, double speed)
+{
+    if (speed != -1 || loop_length > SMALL_PERIMETER_LENGTH(config.small_perimeter_threshold.value))
+        return -1;
+    return config.small_perimeter_speed == 0 ? config.outer_wall_speed * 0.5 :
+        config.small_perimeter_speed.get_abs_value(config.outer_wall_speed);
+}
+
+static double perimeter_path_speed(const ExtrusionPath &path, double speed, double small_speed)
+{
+    return small_speed > 0 && is_perimeter(path.role()) && !is_bridge(path.role()) ? small_speed : speed;
+}
+
 std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, double speed, const ExtrusionEntitiesPtr& region_perimeters, const Point* start_point, const WipeInwardSupport* wipe_support)
 {
     
@@ -5012,13 +5026,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     if (paths.empty()) return "";
 
     // SoftFever: check loop lenght for small perimeter. 
-    double small_peri_speed = -1;
-    if (speed == -1 && loop.length() <= SMALL_PERIMETER_LENGTH(m_config.small_perimeter_threshold.value)) {
-        if(m_config.small_perimeter_speed == 0)
-            small_peri_speed = m_config.outer_wall_speed * 0.5;
-        else
-            small_peri_speed = m_config.small_perimeter_speed.get_abs_value(m_config.outer_wall_speed);
-    }
+    const double small_peri_speed = small_perimeter_speed(m_config, loop.length(), speed);
 
     // Protype: build the scarf seam before the "wipe inside before an external perimeter" move below. The ramp
     // starts past the clipped seam gap and below the layer top, so that move has to end on the ramp's own first
@@ -5156,9 +5164,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
 
 
     const auto speed_for_path = [&speed, &small_peri_speed](const ExtrusionPath& path) {
-        // don't apply small perimeter setting for overhangs/bridges/non-perimeters
-        const bool is_small_peri = is_perimeter(path.role()) && !is_bridge(path.role()) && small_peri_speed > 0;
-        return is_small_peri ? small_peri_speed : speed;
+        return perimeter_path_speed(path, speed, small_peri_speed);
     };
 
     
@@ -5295,7 +5301,7 @@ std::string GCode::extrude_loop(ExtrusionLoop loop, std::string description, dou
     return gcode;
 }
 
-std::string GCode::extrude_multi_path(ExtrusionMultiPath multipath, std::string description, double speed)
+std::string GCode::extrude_multi_path(const ExtrusionMultiPath &multipath, std::string description, double speed)
 {
     // extrude along the path
     std::string gcode;
@@ -5317,8 +5323,10 @@ std::string GCode::extrude_multi_path(ExtrusionMultiPath multipath, std::string 
         m_multi_flow_segment_path_average_mm3_per_mm = weighted_sum_mm3_per_mm / total_multipath_length;
     // Orca: end of multipath average mm3_per_mm value calculation
     
+    const auto *arc = dynamic_cast<const ExtrusionLoopArc*>(&multipath);
+    const double small_speed = arc ? small_perimeter_speed(m_config, arc->loop_length, speed) : -1;
     for (ExtrusionPath path : multipath.paths){
-        gcode += this->_extrude(path, description, speed);
+        gcode += this->_extrude(path, description, perimeter_path_speed(path, speed, small_speed));
         // Orca: Adaptive PA - dont adapt PA after the first pultipath extrusion is completed
         // as we have already set the PA value to the average flow over the totality of the path
         // in the first extrude move.

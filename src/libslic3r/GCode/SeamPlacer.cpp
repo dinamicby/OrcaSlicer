@@ -405,10 +405,17 @@ struct GlobalModelInfo {
 //Extract perimeter polygons of the given layer
 Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerRegion*> &corresponding_regions_out) {
   Polygons polygons;
+  bool layer_has_arcs = false;
   for (const LayerRegion *layer_region : layer->regions()) {
     for (const ExtrusionEntity *ex_entity : layer_region->perimeters.entities) {
       if (ex_entity->is_collection()) { //collection of inner, outer, and overhang perimeters
+        bool has_loop_arcs = false;
         for (const ExtrusionEntity *perimeter : static_cast<const ExtrusionEntityCollection*>(ex_entity)->entities) {
+          // Protype: open arcs have fixed endpoints and cannot supply a seam polygon.
+          if (dynamic_cast<const ExtrusionLoopArc*>(perimeter)) {
+            layer_has_arcs = has_loop_arcs = true;
+            continue;
+          }
           ExtrusionRole role = perimeter->role();
           if (perimeter->is_loop()) {
             for (const ExtrusionPath &path : static_cast<const ExtrusionLoop*>(perimeter)->paths) {
@@ -425,12 +432,14 @@ Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerR
             corresponding_regions_out.push_back(layer_region);
           }
         }
-        if (polygons.empty()) {
+        if (polygons.empty() && !has_loop_arcs) {
           Points p;
           ex_entity->collect_points(p);
           polygons.emplace_back(std::move(p));
           corresponding_regions_out.push_back(layer_region);
         }
+      } else if (dynamic_cast<const ExtrusionLoopArc*>(ex_entity)) {
+        layer_has_arcs = true;
       } else {
         Points p;
         ex_entity->collect_points(p);
@@ -440,7 +449,7 @@ Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerR
     }
   }
 
-  if (polygons.empty()) { // If there are no perimeter polygons for whatever reason (disabled perimeters .. ) insert dummy point
+  if (polygons.empty() && !layer_has_arcs) { // If there are no perimeter polygons for whatever reason (disabled perimeters .. ) insert dummy point
     // it is easier than checking everywhere if the layer is not emtpy, no seam will be placed to this layer anyway
     polygons.emplace_back(Points{ { 0, 0 } });
     corresponding_regions_out.push_back(nullptr);
@@ -1113,6 +1122,7 @@ std::optional<std::pair<size_t, size_t>> SeamPlacer::find_next_seam_in_layer(
     const size_t layer_idx, const float max_distance,
     const SeamPlacerImpl::SeamComparator &comparator) const {
   using namespace SeamPlacerImpl;
+  if (layers[layer_idx].points.empty()) return {};
   std::vector<size_t> nearby_points_indices = find_nearby_points(*layers[layer_idx].points_tree, projected_position,
                                                                  max_distance);
 
@@ -1516,6 +1526,13 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
 
   const PrintObjectSeamData::LayerSeams &layer_perimeters =
       m_seam_per_object.find(layer->object())->second.layers[layer_index];
+
+  // Protype: only inner loops reach here on an arc-only layer. Start them near the nozzle
+  // without introducing a synthetic seam candidate into neighbouring layers' alignment.
+  if (layer_perimeters.points.empty()) {
+    loop.split_at(last_pos, false);
+    return;
+  }
 
   // Find the closest perimeter in the SeamPlacer to this loop.
   // Repeat search until two consecutive points of the loop are found, that result in the same closest_perimeter

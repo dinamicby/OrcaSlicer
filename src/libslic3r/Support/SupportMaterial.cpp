@@ -1124,9 +1124,19 @@ private:
 };
 
 namespace SupportMaterialInternal {
-    static inline bool has_bridging_perimeters(const ExtrusionLoop &loop)
+    // Protype: bridge roles survive when an external loop is split into open arcs.
+    static const ExtrusionPaths *perimeter_paths(const ExtrusionEntity *entity)
     {
-        for (const ExtrusionPath &ep : loop.paths)
+        if (entity->is_loop())
+            return &static_cast<const ExtrusionLoop*>(entity)->paths;
+        if (const auto *arc = dynamic_cast<const ExtrusionLoopArc*>(entity))
+            return &arc->paths;
+        return nullptr;
+    }
+
+    static inline bool has_bridging_perimeters(const ExtrusionPaths &paths)
+    {
+        for (const ExtrusionPath &ep : paths)
             if (ep.role() == erOverhangPerimeter && ! ep.polyline.empty())
                 return int(ep.size()) >= (ep.is_closed() ? 3 : 2);
         return false;
@@ -1137,11 +1147,11 @@ namespace SupportMaterialInternal {
             if (ee->is_collection()) {
                 for (const ExtrusionEntity *ee2 : static_cast<const ExtrusionEntityCollection*>(ee)->entities) {
                     assert(! ee2->is_collection());
-                    if (ee2->is_loop())
-                        if (has_bridging_perimeters(*static_cast<const ExtrusionLoop*>(ee2)))
+                    if (const auto *paths = perimeter_paths(ee2))
+                        if (has_bridging_perimeters(*paths))
                             return true;
                 }
-            } else if (ee->is_loop() && has_bridging_perimeters(*static_cast<const ExtrusionLoop*>(ee)))
+            } else if (const auto *paths = perimeter_paths(ee); paths && has_bridging_perimeters(*paths))
                 return true;
         }
         return false;
@@ -1170,10 +1180,10 @@ namespace SupportMaterialInternal {
         return false;
     }
 
-    static inline void collect_bridging_perimeter_areas(const ExtrusionLoop &loop, const float expansion_scaled, Polygons &out)
+    static inline void collect_bridging_perimeter_areas(const ExtrusionPaths &paths, const float expansion_scaled, Polygons &out)
     {
         assert(expansion_scaled >= 0.f);
-        for (const ExtrusionPath &ep : loop.paths)
+        for (const ExtrusionPath &ep : paths)
             if (ep.role() == erOverhangPerimeter && ! ep.polyline.empty()) {
                 float exp = 0.5f * (float)scale_(ep.width) + expansion_scaled;
                 if (ep.is_closed()) {
@@ -1202,11 +1212,11 @@ namespace SupportMaterialInternal {
             if (ee->is_collection()) {
                 for (const ExtrusionEntity *ee2 : static_cast<const ExtrusionEntityCollection*>(ee)->entities) {
                     assert(! ee2->is_collection());
-                    if (ee2->is_loop())
-                        collect_bridging_perimeter_areas(*static_cast<const ExtrusionLoop*>(ee2), expansion_scaled, out);
+                    if (const auto *paths = perimeter_paths(ee2))
+                        collect_bridging_perimeter_areas(*paths, expansion_scaled, out);
                 }
-            } else if (ee->is_loop())
-                collect_bridging_perimeter_areas(*static_cast<const ExtrusionLoop*>(ee), expansion_scaled, out);
+            } else if (const auto *paths = perimeter_paths(ee))
+                collect_bridging_perimeter_areas(*paths, expansion_scaled, out);
         }
     }
 

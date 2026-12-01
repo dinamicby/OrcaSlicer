@@ -3190,6 +3190,7 @@ const std::string PrintStatistics::TotalFilamentUsedWipeTowerValueMask = "; tota
 #define JSON_EXTRUSION_ENTITIES                "entities"
 #define JSON_EXTRUSION_TYPE_PATH               "path"
 #define JSON_EXTRUSION_TYPE_MULTIPATH          "multipath"
+#define JSON_EXTRUSION_TYPE_LOOP_ARC           "loop_arc"
 #define JSON_EXTRUSION_TYPE_LOOP               "loop"
 #define JSON_EXTRUSION_TYPE_COLLECTION         "collection"
 #define JSON_EXTRUSION_POLYLINE                "polyline"
@@ -3315,6 +3316,13 @@ static bool convert_extrusion_to_json(json& entity_json, json& entity_paths_json
         return false;
     }
 
+    // Protype: cached arcs must retain their seam and speed semantics on reload.
+    if (const auto *arc = dynamic_cast<const ExtrusionLoopArc*>(multipath)) {
+        path_type = JSON_EXTRUSION_TYPE_LOOP_ARC;
+        entity_json[JSON_EXTRUSION_LOOP_ROLE] = arc->loop_role;
+        entity_json["loop_length"] = arc->loop_length;
+        entity_json["late"] = arc->late;
+    }
     entity_json[JSON_EXTRUSION_ENTITY_TYPE] = path_type;
 
     if (path) {
@@ -3582,8 +3590,10 @@ static bool convert_extrusion_from_json(const json& entity_json, ExtrusionEntity
         *path = entity_json[JSON_EXTRUSION_PATHS][0];
         entity_collection.entities.push_back(path);
     }
-    else if (path_type == JSON_EXTRUSION_TYPE_MULTIPATH) {
-        ExtrusionMultiPath* multipath = new ExtrusionMultiPath();
+    else if (path_type == JSON_EXTRUSION_TYPE_MULTIPATH || path_type == JSON_EXTRUSION_TYPE_LOOP_ARC) {
+        ExtrusionMultiPath* multipath = path_type == JSON_EXTRUSION_TYPE_LOOP_ARC ?
+            new ExtrusionLoopArc(entity_json["loop_length"], entity_json[JSON_EXTRUSION_LOOP_ROLE], entity_json["late"]) :
+            new ExtrusionMultiPath();
         if (!multipath) {
             BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(": oom when new ExtrusionMultiPath");
             return false;
