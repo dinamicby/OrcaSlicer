@@ -409,6 +409,20 @@ public:
     ExtrusionEntity *clone_move() override { return new ExtrusionLoopArc(std::move(*this)); }
 };
 
+// Protype: the arcs of one split loop in print order, as indices into the input of chain_loop_arcs().
+// `closed` when the last arc ends where the first one starts, so the arcs cover the whole parent loop.
+struct ExtrusionLoopArcChain
+{
+    std::vector<size_t> arcs;
+    bool                closed = false;
+};
+
+// Protype: join the arcs of split Auto loops back into their parent loops. Neighbouring arcs of one loop share
+// their cut point exactly and carry the same loop_length and loop_role, whatever the order they are printed in.
+// Arcs whose neighbour is missing form open chains. Every arc appears in exactly one chain. Open chains come first,
+// then closed ones, each started at its earliest input arc, so the result depends only on the input order.
+std::vector<ExtrusionLoopArcChain> chain_loop_arcs(const std::vector<const ExtrusionLoopArc*> &arcs);
+
 // Single continuous extrusion loop, possibly with varying extrusion thickness, extrusion height or bridging / non bridging.
 class ExtrusionLoop : public ExtrusionEntity
 {

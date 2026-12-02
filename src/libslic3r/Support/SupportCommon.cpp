@@ -67,7 +67,7 @@ void remove_bridges_from_contacts(
         // Trim the perimeters of this layer by the lower layer to get the unsupported pieces of perimeters.
         overhang_perimeters = diff_pl(overhang_perimeters, lower_grown_slices);
     #else
-        Polylines overhang_perimeters = diff_pl(layerm.perimeters.as_polylines(), lower_grown_slices);
+        Polylines overhang_perimeters = perimeters_outside(layerm.perimeters, lower_grown_slices);
     #endif
         
         // only consider straight overhangs

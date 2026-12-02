@@ -97,7 +97,7 @@ public:
     bool    has_extrusions() const { return ! this->perimeters.entities.empty() || ! this->fills.entities.empty(); }
     //BBS
     void    simplify_infill_extrusion_entity() { simplify_entity_collection(&fills); }
-    void    simplify_wall_extrusion_entity() { simplify_entity_collection(&perimeters); }
+    void    simplify_wall_extrusion_entity();
 private:
     void    simplify_entity_collection(ExtrusionEntityCollection* entity_collection);
     void    simplify_path(ExtrusionPath* path);

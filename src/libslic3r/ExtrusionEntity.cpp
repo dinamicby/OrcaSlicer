@@ -4,8 +4,10 @@
 #include "ClipperUtils.hpp"
 #include "Extruder.hpp"
 #include "Flow.hpp"
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include "Utils.hpp"
 
@@ -80,6 +82,58 @@ double ExtrusionMultiPath::length() const
     for (const ExtrusionPath &path : this->paths)
         len += path.polyline.length();
     return len;
+}
+
+std::vector<ExtrusionLoopArcChain> chain_loop_arcs(const std::vector<const ExtrusionLoopArc*> &arcs)
+{
+    const size_t n = arcs.size();
+    auto point_less = [](const Point &a, const Point &b) { return a.x() < b.x() || (a.x() == b.x() && a.y() < b.y()); };
+    // Arcs sorted by their first point; equal points keep the input order.
+    std::vector<size_t> by_start(n);
+    std::iota(by_start.begin(), by_start.end(), size_t(0));
+    std::sort(by_start.begin(), by_start.end(), [&](size_t a, size_t b) {
+        const Point &pa = arcs[a]->first_point(), &pb = arcs[b]->first_point();
+        return point_less(pa, pb) || (pa == pb && a < b);
+    });
+
+    constexpr size_t none = std::numeric_limits<size_t>::max();
+    std::vector<size_t> next(n, none), prev(n, none);
+    for (size_t i = 0; i < n; ++i) {
+        const ExtrusionLoopArc &arc = *arcs[i];
+        const Point &end = arc.last_point();
+        auto it = std::lower_bound(by_start.begin(), by_start.end(), end,
+            [&](size_t j, const Point &p) { return point_less(arcs[j]->first_point(), p); });
+        for (; it != by_start.end() && arcs[*it]->first_point() == end; ++it) {
+            const ExtrusionLoopArc &other = *arcs[*it];
+            if (prev[*it] == none && other.loop_role == arc.loop_role && other.loop_length == arc.loop_length) {
+                next[i] = *it;
+                prev[*it] = i;
+                break;
+            }
+        }
+    }
+
+    std::vector<ExtrusionLoopArcChain> chains;
+    std::vector<bool> done(n, false);
+    auto walk = [&](size_t start) {
+        ExtrusionLoopArcChain chain;
+        size_t i = start;
+        do {
+            chain.arcs.push_back(i);
+            done[i] = true;
+            i = next[i];
+        } while (i != none && !done[i]);
+        chain.closed = i == start;
+        chains.push_back(std::move(chain));
+    };
+    // Open chains start at an arc nothing leads into; whatever is left forms closed loops.
+    for (size_t i = 0; i < n; ++i)
+        if (!done[i] && prev[i] == none)
+            walk(i);
+    for (size_t i = 0; i < n; ++i)
+        if (!done[i])
+            walk(i);
+    return chains;
 }
 
 void ExtrusionMultiPath::polygons_covered_by_width(Polygons &out, const float scaled_epsilon) const

@@ -3,6 +3,7 @@ add_executable(${_TEST_NAME}_tests
 	${_TEST_NAME}_tests.cpp
 	test_data.cpp
 	test_data.hpp
+	test_auto_wall_arcs.cpp
 	test_extrusion_entity.cpp
 	test_fan_paint.cpp
 	test_fill.cpp

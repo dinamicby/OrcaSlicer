@@ -165,6 +165,13 @@ private:
     bool is_reverse{true};
 };
 
+// Protype: the parts of a layer's perimeters outside `supported`, for the bridge tests of the support generators.
+// An Auto loop split into arcs is joined back into its parent loop first: a cut inside a bridge span would end both
+// halves in the air, neither would count as a straight bridge supported at both ends, and support would stay under
+// it. A whole parent loop is clipped as a closed path, which also joins its pieces across the start point. Without
+// split loops the result is exactly diff_pl(perimeters.as_polylines(), supported).
+Polylines perimeters_outside(const ExtrusionEntityCollection &perimeters, const Polygons &supported);
+
 } // namespace Slic3r
 
 #endif

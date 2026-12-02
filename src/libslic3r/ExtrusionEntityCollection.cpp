@@ -1,4 +1,5 @@
 #include "ExtrusionEntityCollection.hpp"
+#include "ClipperUtils.hpp"
 #include "ShortestPath.hpp"
 #include <algorithm>
 #include <cmath>
@@ -151,6 +152,48 @@ double ExtrusionEntityCollection::min_mm3_per_mm() const
     for (const ExtrusionEntity *entity : this->entities)
     	min_mm3_per_mm = std::min(min_mm3_per_mm, entity->min_mm3_per_mm());
     return min_mm3_per_mm;
+}
+
+// Protype: collect polylines in the order ExtrusionEntityCollection::as_polylines() does, keeping the arcs of split
+// Auto loops apart.
+static void collect_perimeter_polylines(const ExtrusionEntity &entity, Polylines &polylines, std::vector<const ExtrusionLoopArc*> &arcs)
+{
+    if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection*>(&entity)) {
+        for (const ExtrusionEntity *child : collection->entities)
+            collect_perimeter_polylines(*child, polylines, arcs);
+    } else if (const auto *arc = dynamic_cast<const ExtrusionLoopArc*>(&entity))
+        arcs.push_back(arc);
+    else
+        entity.collect_polylines(polylines);
+}
+
+Polylines perimeters_outside(const ExtrusionEntityCollection &perimeters, const Polygons &supported)
+{
+    Polylines polylines;
+    std::vector<const ExtrusionLoopArc*> arcs;
+    collect_perimeter_polylines(perimeters, polylines, arcs);
+    if (arcs.empty())
+        return diff_pl(polylines, supported);
+
+    Polygons loops;
+    for (const ExtrusionLoopArcChain &chain : chain_loop_arcs(arcs)) {
+        Polyline line;
+        for (size_t idx : chain.arcs) {
+            const Polyline arc = arcs[idx]->as_polyline();
+            if (line.empty())
+                line = arc;
+            else if (! arc.empty())
+                line.points.insert(line.points.end(), arc.points.begin() + 1, arc.points.end());
+        }
+        if (chain.closed && line.size() >= 4) {
+            line.points.pop_back();
+            loops.emplace_back(std::move(line.points));
+        } else if (line.size() >= 2)
+            polylines.emplace_back(std::move(line));
+    }
+    Polylines out = diff_pl(polylines, supported);
+    append(out, diff_pl(loops, supported));
+    return out;
 }
 
 }

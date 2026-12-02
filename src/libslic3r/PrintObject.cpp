@@ -3902,7 +3902,7 @@ void PrintObject::remove_bridges_from_contacts(
         Polygons lower_grown_slices = offset(lower_layer_polygons,
             //FIXME to mimic the decision in the perimeter generator, we should use half the external perimeter width.
             0.5f * fw, SUPPORT_SURFACES_OFFSET_PARAMETERS);
-        Polylines overhang_perimeters = diff_pl(layerm->perimeters.as_polylines(), lower_grown_slices);
+        Polylines overhang_perimeters = perimeters_outside(layerm->perimeters, lower_grown_slices);
         // only consider straight overhangs
             // only consider overhangs having endpoints inside layer's slices
             // convert bridging polylines into polygons by inflating them with their thickness

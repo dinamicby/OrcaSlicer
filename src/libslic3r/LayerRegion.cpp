@@ -1004,6 +1004,46 @@ void LayerRegion::export_region_fill_surfaces_to_svg_debug(const char *name) con
     this->export_region_fill_surfaces_to_svg(debug_out_path("LayerRegion-fill_surfaces-%s-%d.svg", name, idx ++).c_str());
 }
 
+// Protype: the arcs of split Auto loops in the wall collection, in the order simplify_entity_collection() visits them.
+static void collect_loop_arcs(ExtrusionEntityCollection &collection, std::vector<ExtrusionLoopArc*> &arcs)
+{
+    for (ExtrusionEntity *entity : collection.entities) {
+        if (auto *child = dynamic_cast<ExtrusionEntityCollection*>(entity))
+            collect_loop_arcs(*child, arcs);
+        else if (auto *arc = dynamic_cast<ExtrusionLoopArc*>(entity))
+            arcs.push_back(arc);
+    }
+}
+
+void LayerRegion::simplify_wall_extrusion_entity()
+{
+    // Protype: a whole loop decides small_perimeter_speed from its simplified length (GCode::extrude_loop()). The arcs
+    // of a split loop get the same: their loop_length becomes the simplified length of the parent loop. Chain them
+    // now, while neighbouring arcs still meet at the very same cut point.
+    std::vector<ExtrusionLoopArc*> arcs;
+    collect_loop_arcs(this->perimeters, arcs);
+    const std::vector<ExtrusionLoopArcChain> chains = chain_loop_arcs(std::vector<const ExtrusionLoopArc*>(arcs.begin(), arcs.end()));
+    std::vector<double> before(arcs.size());
+    for (size_t i = 0; i < arcs.size(); ++ i)
+        before[i] = arcs[i]->length();
+
+    simplify_entity_collection(&this->perimeters);
+
+    for (const ExtrusionLoopArcChain &chain : chains) {
+        double length_before = 0., length_after = 0.;
+        for (size_t idx : chain.arcs) {
+            length_before += before[idx];
+            length_after  += arcs[idx]->length();
+        }
+        // An incomplete loop keeps its share: scale the original length by how much its own arcs shrank.
+        const double loop_length = chain.closed ? length_after :
+            length_before > 0. ? arcs[chain.arcs.front()]->loop_length * length_after / length_before :
+                                 arcs[chain.arcs.front()]->loop_length;
+        for (size_t idx : chain.arcs)
+            arcs[idx]->loop_length = loop_length;
+    }
+}
+
 void LayerRegion::simplify_entity_collection(ExtrusionEntityCollection* entity_collection)
 {
     for (size_t i = 0; i < entity_collection->entities.size(); i++) {
