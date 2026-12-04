@@ -191,6 +191,15 @@ public:
             tail->next = std::move(p);
             tail = new_tail;
         }
+        // A waiter checks "queue empty" under head_mutex and then sleeps on
+        // data_cond. Without taking head_mutex here, the new tail and the
+        // notify can land between that check and the sleep, and the wake-up
+        // is lost: the API thread sleeps forever and mcDispatch never returns.
+        // Taking head_mutex once orders the notify after the waiter is either
+        // asleep or has not yet checked (and will then see the new tail).
+        {
+            std::lock_guard<std::mutex> head_lock(head_mutex);
+        }
         data_cond.notify_one();
     }
 
