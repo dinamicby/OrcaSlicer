@@ -451,11 +451,13 @@ static void split_finished_wall(const PendingWallSplit &split, bool has_fuzzy_sk
     for (const ExtrusionPath &path : loop.paths) {
         // Protype: a disconnected Arachne result has no single traversal. Keep the original entity.
         if (path.polyline.empty() || points.back() != path.first_point()) return;
-        for (const Point &p : path.polyline.points)
+        for (const Point3 &p3 : path.polyline.points) {
+            const Point p(p3.x(), p3.y());
             if (p != points.back()) {
                 points.push_back(p);
                 edge_paths.push_back(&path);
             }
+        }
     }
     if (points.size() < 4 || points.front() != points.back()) return;
 
@@ -510,9 +512,9 @@ static void split_finished_wall(const PendingWallSplit &split, bool has_fuzzy_sk
         visit_wall_arc(points, start, cuts[(i + 1) % cuts.size()], [&](size_t edge, const Point &a, const Point &b) {
             if (source != edge_paths[edge]) {
                 source = edge_paths[edge];
-                arc.paths.emplace_back(Polyline{a, b}, *source);
+                arc.paths.emplace_back(Polyline3(Polyline{a, b}), *source);
             } else
-                arc.paths.back().polyline.points.push_back(b);
+                arc.paths.back().polyline.points.emplace_back(b.x(), b.y(), coord_t(0));
         });
         if (!arc.empty())
             (start.late_after ? late : early).append(std::move(arc));

@@ -3601,14 +3601,14 @@ void PrintConfigDef::init_fff_params()
     def->sidetext = L("mm");
     def->min      = -100;
     def->max      = 100;
-    def->mode     = comExpert;
+    def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0));
 
     def = this->add("zaa_enabled", coBool);
     def->label    = L("Z contouring enabled");
     def->category = L("Quality");
     def->tooltip  = L("Enable Z-layer contouring (aka Z-layer anti-aliasing).");
-    def->mode     = comExpert;
+    def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("zaa_minimize_perimeter_height", coFloat);
@@ -3620,14 +3620,14 @@ void PrintConfigDef::init_fff_params()
     def->sidetext = L("°");
     def->min      = 0;
     def->max      = 90;
-    def->mode     = comExpert;
+    def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0));
 
     def = this->add("zaa_dont_alternate_fill_direction", coBool);
     def->label    = L("Don't alternate fill direction");
     def->category = L("Quality");
     def->tooltip  = L("Disable alternating fill direction when using Z contouring.");
-    def->mode     = comExpert;
+    def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("zaa_min_z", coFloat);
@@ -3638,7 +3638,7 @@ void PrintConfigDef::init_fff_params()
     def->sidetext = L("mm");
     def->min      = 0;
     def->max      = 100;
-    def->mode     = comExpert;
+    def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.05));
 
     def = this->add("layer_change_gcode", coString);
@@ -4804,7 +4804,7 @@ void PrintConfigDef::init_fff_params()
                      "Uses the regular wipe if no adjacent inner wall is already printed (single-wall areas or "
                      "Outer/Inner wall order), or if no supported inward path can be found, for example at tight "
                      "corners or seam gaps.");
-    def->mode = comAdvanced; // Protype: upstream comExpert; this fork has no such mode.
+    def->mode = comAdvanced; // Protype: upstream comAdvanced; this fork has no such mode.
     def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("wipe_inward_distance", coFloatOrPercent);
@@ -4821,7 +4821,7 @@ void PrintConfigDef::init_fff_params()
     def->min = 0;
     def->max = 100;
     def->max_literal = 2; // Orca: G-code generation also clamps literal values to the actual outer-wall width.
-    def->mode = comAdvanced; // Protype: upstream comExpert; this fork has no such mode.
+    def->mode = comAdvanced; // Protype: upstream comAdvanced; this fork has no such mode.
     def->set_default_value(new ConfigOptionFloatOrPercent(50, true));
 
     def = this->add("wipe_before_external_loop", coBool);
