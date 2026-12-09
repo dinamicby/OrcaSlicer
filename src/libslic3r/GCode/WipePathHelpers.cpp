@@ -77,8 +77,8 @@ Point sample_path_at_distance(const ExtrusionPaths &paths, bool forward, double 
     for (int pi = forward ? 0 : (int)paths.size() - 1;
          pi >= 0 && pi < (int)paths.size() && remaining > 0.;
          pi += forward ? 1 : -1) {
-        // Protype: this fork keeps extrusion paths two-dimensional (Points, not Points3).
-        const Points &pts = paths[pi].polyline.points;
+        // ZAA: extrusion paths carry Z (Points3); wipe distance is measured in XY.
+        const Points pts = to_points(paths[pi].polyline.points);
         for (int i = forward ? 0 : (int)pts.size() - 1;
              remaining > 0. && (forward ? i + 1 < (int)pts.size() : i > 0);
              i += forward ? 1 : -1) {
