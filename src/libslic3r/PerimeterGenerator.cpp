@@ -2794,12 +2794,24 @@ void PerimeterGenerator::process_arachne()
             loop_number = 0;
 
         Arachne::WallToolPathsParams input_params_tmp = input_params;
+        input_params_tmp.fixed_outer_wall = object_config->arachne_fixed_outer_wall;
         
         Polygons   last_p = to_polygons(last);
         Arachne::WallToolPaths wallToolPaths(last_p, bead_width_0, perimeter_spacing, coord_t(loop_number + 1),
                                                wall_0_inset, layer_height, input_params_tmp);
         std::vector<Arachne::VariableWidthLines>   perimeters = wallToolPaths.getToolPaths();
         ExPolygons  infill_contour = union_ex(wallToolPaths.getInnerContour());
+
+        // Protype: a single perimeter leaves the middle gap inside the infill contour.
+        // Set it aside before the inner pass can widen it or infill can discard it.
+        Polygons narrow;
+        if (input_params_tmp.fixed_outer_wall && loop_number == 0 && !infill_contour.empty()) {
+            const coord_t threshold = inner_loop_number >= 0 ? scaled<coord_t>(std::max(input_params.min_bead_width, input_params.min_middle_width())) :
+                                                               std::max(perimeter_spacing, ext_perimeter_spacing2);
+            ExPolygons wide = opening_ex(infill_contour, 0.5f * threshold);
+            narrow = diff(infill_contour, wide);
+            infill_contour = std::move(wide);
+        }
 
         // Check if there are some remaining perimeters to generate (the number of perimeters
         // is greater than one together with enabled the single perimeter on top surface feature).
@@ -2848,7 +2860,7 @@ void PerimeterGenerator::process_arachne()
                 top_expolygons = intersection_ex(top_expolygons, infill_contour);
 
                 const Polygons not_top_polygons = to_polygons(offset_ex(not_top_expolygons,wall_0_inset));
-                Arachne::WallToolPaths inner_wall_tool_paths(not_top_polygons, perimeter_spacing, perimeter_spacing, coord_t(inner_loop_number + 1), 0, layer_height, input_params_tmp);
+                Arachne::WallToolPaths inner_wall_tool_paths(not_top_polygons, perimeter_spacing, perimeter_spacing, coord_t(inner_loop_number + 1), 0, layer_height, input_params);
                 std::vector<Arachne::VariableWidthLines> inner_perimeters = inner_wall_tool_paths.getToolPaths();
 
                 // Recalculate indexes of inner perimeters before merging them.
@@ -2867,13 +2879,26 @@ void PerimeterGenerator::process_arachne()
                 // There is no top surface ExPolygon, so we call Arachne again with parameters
                 // like when the single perimeter feature is disabled.
                 Arachne::WallToolPaths no_single_perimeter_tool_paths(last_p, bead_width_0, perimeter_spacing, coord_t(inner_loop_number + 2), wall_0_inset, layer_height, input_params_tmp);
+                narrow.clear();
                 perimeters     = no_single_perimeter_tool_paths.getToolPaths();
                 infill_contour = union_ex(no_single_perimeter_tool_paths.getInnerContour());
             }
         }
         //PS
 
-        loop_number = int(perimeters.size()) - 1;
+        // Protype: gap lines are inner walls for ordering, but do not change infill overlap.
+        const size_t perimeter_count = perimeters.size();
+        loop_number = int(perimeter_count) - 1;
+        if (!narrow.empty()) {
+            Arachne::WallToolPathsParams gap_params = input_params;
+            gap_params.min_feature_size = gap_params.min_bead_width = input_params.min_middle_width();
+            Arachne::WallToolPaths gap_paths(narrow, perimeter_spacing, perimeter_spacing, 1, 0, layer_height, gap_params);
+            for (const Arachne::VariableWidthLines &lines : gap_paths.getToolPaths()) {
+                perimeters.push_back(lines);
+                for (Arachne::ExtrusionLine &line : perimeters.back())
+                    ++line.inset_idx;
+            }
+        }
 
         #ifdef ARACHNE_DEBUG
         {
@@ -3115,7 +3140,7 @@ void PerimeterGenerator::process_arachne()
             this->loops->append(extrusion_coll);
         }
 
-        const coord_t spacing = (perimeters.size() == 1) ? ext_perimeter_spacing2 : perimeter_spacing;
+        const coord_t spacing = (perimeter_count == 1) ? ext_perimeter_spacing2 : perimeter_spacing;
 
         if (offset_ex(infill_contour, -float(spacing / 2.)).empty())
             infill_contour.clear(); // Infill region is too small, so let's filter it out.

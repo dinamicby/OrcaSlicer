@@ -113,6 +113,12 @@ protected:
      * Equals 180 - the "limit bisector angle" from the paper
      */
     double  transitioning_angle;
+
+    /*!
+     * Protype: with a fixed outer wall, the thickness at which two full outer beads fit and stop growing.
+     * Kept here so that every strategy wrapped around RedistributeBeadingStrategy reports it. 0 when unused.
+     */
+    coord_t fixed_outer_walls_thickness = 0;
 };
 
 using BeadingStrategyPtr = std::unique_ptr<BeadingStrategy>;

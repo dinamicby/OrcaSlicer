@@ -6231,6 +6231,14 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<PerimeterGeneratorType>(PerimeterGeneratorType::Arachne));
 
+    def = this->add("arachne_fixed_outer_wall", coBool);
+    def->label = L("Keep outer wall unchanged");
+    def->category = L("Quality");
+    def->tooltip = L("Keep the outer wall at one constant width and let Arachne adapt only the inner walls. "
+                     "Where two full outer lines do not fit, the wall is printed as usual.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("wall_transition_length", coPercent);
     def->label = L("Wall transition length");
     def->category = L("Quality");
