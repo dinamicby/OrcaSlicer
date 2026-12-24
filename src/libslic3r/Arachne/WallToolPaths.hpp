@@ -35,6 +35,11 @@ public:
     float   wall_transition_filter_deviation = 0.f;
     int     wall_distribution_count          = 1;
     bool    is_top_or_bottom_layer           = false;
+    // Protype: outer walls keep their nominal width, the middle line takes the rest.
+    bool    fixed_outer_wall                 = false;
+
+    // Protype: the thinnest middle line. min_feature_size may be zero, a line may not.
+    float   min_middle_width() const { return std::max(min_feature_size, 0.05f); }
 };
 
 WallToolPathsParams make_paths_params(const int layer_id, const PrintObjectConfig &print_object_config, const PrintConfig &print_config);
