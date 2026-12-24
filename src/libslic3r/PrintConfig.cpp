@@ -1182,6 +1182,16 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
+    // Protype: let bridge ends use inner walls while keeping the outer pair.
+    def = this->add("bridge_anchor_walls", coInt);
+    def->label = L("Walls under bridge ends");
+    def->category = L("Quality");
+    def->tooltip = L("How many walls of the layer below the bridge ends rest on. Two outer walls always stay. "
+                     "Set to 0 to keep the usual bridges.");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(0));
+
     def = this->add("counterbore_hole_bridging", coEnum);
     def->label = L("Bridge counterbore holes");
     def->category = L("Quality");

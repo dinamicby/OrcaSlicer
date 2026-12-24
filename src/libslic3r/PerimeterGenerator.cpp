@@ -1,6 +1,7 @@
 #include "PerimeterGenerator.hpp"
 #include "AABBTreeLines.hpp"
 #include "BridgeDetector.hpp"
+#include "BridgeWallAnchors.hpp"
 #include "ClipperUtils.hpp"
 #include "ExtrusionEntity.hpp"
 #include "ExtrusionEntityCollection.hpp"
@@ -838,6 +839,12 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
                              perimeter_generator.layer_id % 2 == 1;  // Only calculate overhang degree on even (from GUI POV) layers
 
     ExtrusionEntityCollection extrusion_coll;
+    // Protype: compatible regions may share the same Arachne loops.
+    const auto *regions = perimeter_generator.compatible_regions;
+    const bool track_depth = track_entities || (!perimeter_generator.print_config->spiral_mode && regions &&
+        std::any_of(regions->begin(), regions->end(), [](const LayerRegion *region) {
+            return bridge_anchor_count(region->region().config()) > 0;
+        }));
     for (PerimeterGeneratorArachneExtrusion& pg_extrusion : pg_extrusions) {
         Arachne::ExtrusionLine* extrusion = pg_extrusion.extrusion;
         const size_t first = extrusion_coll.entities.size();
@@ -991,7 +998,7 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
             if (extrusion->is_closed) {
                 ExtrusionLoop extrusion_loop(std::move(paths), pg_extrusion.is_contour ? elrDefault : elrHole);
                 extrusion_loop.make_counter_clockwise();
-                if (track_entities)
+                if (track_depth)
                     extrusion_loop.inset_idx = extrusion->inset_idx;
                 // TODO: it seems in practice that ExtrusionLoops occasionally have significantly disconnected paths,
                 // triggering the asserts below. Is this a problem?
