@@ -197,6 +197,7 @@ void Layer::make_perimeters()
             region->fill_expolygons.clear();
             region->fill_surfaces.clear();
             region->bridge_anchor_areas.clear();
+            region->bridge_anchor_support.clear();
         }
         region->bridge_ensuring_areas.clear();
     }
