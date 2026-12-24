@@ -73,6 +73,12 @@ SmallAreaInfillFlowCompensator::SmallAreaInfillFlowCompensator(const Slic3r::GCo
             throw Slic3r::InvalidArgument("Final compensation factor for small area infill flow compensation model must be 1.0");
         }
 
+        // The spline takes at least two points: with none it writes through a null pointer, with one it reads
+        // ahead of its own arrays. A model whose lines hold no "length,factor" pair gets here without any.
+        if (eLengths.size() < 2) {
+            throw Slic3r::InvalidArgument("Small area infill compensation model must have at least two points");
+        }
+
         flowModel = std::make_unique<tk::spline>();
         flowModel->set_points(eLengths, flowComps);
 
