@@ -25,7 +25,7 @@ std::vector<BridgeAnchorSegment> split_at_bridge_anchors(const ExtrusionPath &pa
     std::vector<BridgeAnchorSegment> result;
     const auto &points = path.polyline.points;
     for (size_t i = 1; i < points.size(); ++i) {
-        const Line line(points[i - 1].to_point(), points[i].to_point());
+        const Line line(points[i - 1], points[i]);
         if (line.a == line.b)
             continue;
         Point      start = line.a;
@@ -34,10 +34,10 @@ std::vector<BridgeAnchorSegment> split_at_bridge_anchors(const ExtrusionPath &pa
                 return;
             const bool inside = boundary.outside(start + (end - start) / 2) <= 0;
             if (result.empty() || result.back().inside != inside) {
-                result.push_back({ExtrusionPath(Polyline3(), path), inside});
-                result.back().path.polyline.points.emplace_back(start, points[i - 1].z());
+                result.push_back({ExtrusionPath(Polyline(), path), inside});
+                result.back().path.polyline.points.emplace_back(start);
             }
-            result.back().path.polyline.points.emplace_back(end, points[i].z());
+            result.back().path.polyline.points.emplace_back(end);
             start = end;
         };
         for (const auto &hit : boundary.intersections_with_line<true>(line))
