@@ -59,6 +59,9 @@ public:
     SurfaceCollection           fill_surfaces;
     // BBS: Unspecified fill polygons, used for interecting when we don't want the infill/perimeter overlap
     ExPolygons                  fill_no_overlap_expolygons;
+    // Protype: wall footprints given to bridges and sparse fill reinforced just for the layer above.
+    ExPolygons                  bridge_anchor_areas;
+    ExPolygons                  bridge_ensuring_areas;
 
     // collection of expolygons representing the bridged areas (thus not
     // needing support material)

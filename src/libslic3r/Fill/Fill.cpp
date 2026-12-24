@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <memory>
 
+#include "../BridgeWallAnchors.hpp"
 #include "../ClipperUtils.hpp"
 #include "../Geometry.hpp"
 #include "../Layer.hpp"
@@ -1169,6 +1170,40 @@ void export_group_fills_to_svg(const char *path, const std::vector<SurfaceFill> 
 }
 #endif
 
+// Protype: a supported part of a thick bridge only has one layer of room.
+static void limit_bridge_flow(ExtrusionEntity *&entity, const BridgeAnchorBoundary &boundary, float spacing, float height)
+{
+    if (auto *collection = dynamic_cast<ExtrusionEntityCollection *>(entity)) {
+        for (auto *&child : collection->entities)
+            limit_bridge_flow(child, boundary, spacing, height);
+        return;
+    }
+    const auto *path = dynamic_cast<const ExtrusionPath *>(entity);
+    const double limit = double(spacing) * height;
+    if (!path || (path->role() != erBridgeInfill && path->role() != erInternalBridgeInfill) || path->mm3_per_mm <= limit)
+        return;
+
+    auto pieces = split_at_bridge_anchors(*path, boundary);
+    if (std::none_of(pieces.begin(), pieces.end(), [](const auto &piece) { return piece.inside; }))
+        return;
+
+    // Protype: only the entire stroke may be reordered or reversed.
+    auto line = std::make_unique<ExtrusionMultiPath>();
+    if (!path->can_reverse())
+        line->set_reverse();
+    line->paths.reserve(pieces.size());
+    for (auto &piece : pieces) {
+        if (piece.inside) {
+            piece.path.mm3_per_mm = limit;
+            piece.path.height = height;
+            piece.path.width = Flow::rounded_rectangle_extrusion_width_from_spacing(spacing, height);
+        }
+        line->paths.emplace_back(std::move(piece.path));
+    }
+    delete entity;
+    entity = line.release();
+}
+
 // friend to Layer
 void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive::Octree* support_fill_octree, FillLightning::Generator* lightning_generator)
 {
@@ -1232,6 +1267,8 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
         }
 
         LayerRegion* layerm = this->m_regions[surface_fill.region_id];
+        auto &entities = layerm->fills.entities;
+        const size_t first_fill = entities.size();
 
         // Maximum length of the perimeter segment linking two infill lines.
         f->link_max_length = (coord_t)scale_(link_max_length);
@@ -1302,8 +1339,27 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 			// BBS: make fill
 			f->fill_surface_extrusion(&surface_fill.surface,
 				params,
-				m_regions[surface_fill.region_id]->fills.entities);
+				entities);
 		}
+
+        // Protype: group_fills can put compatible regions into a single collection.
+        if (params.flow.bridge() && surface_fill.surface.is_bridge() && first_fill < entities.size()) {
+            ExPolygons anchors;
+            for (size_t id : surface_fill.region_id_group) {
+                const LayerRegion &region = *m_regions[id];
+                if (region.bridge_anchor_areas.empty())
+                    continue;
+                append(anchors, region.bridge_anchor_areas);
+                // Protype: free tips can run into the wall overlap. Keep the span boundary fixed.
+                const float reach = 0.5f * region.flow(frPerimeter).scaled_spacing();
+                append(anchors, diff_ex(offset_ex(region.bridge_anchor_areas, reach), region.fill_no_overlap_expolygons));
+            }
+            if (!anchors.empty()) {
+                const BridgeAnchorBoundary boundary(to_lines(union_ex(anchors)));
+                for (size_t i = first_fill; i < entities.size(); ++i)
+                    limit_bridge_flow(entities[i], boundary, surface_fill.params.spacing, float(height));
+            }
+        }
     }
 
     // add thin fill regions
