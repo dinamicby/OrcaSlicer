@@ -1131,6 +1131,10 @@ namespace SupportMaterialInternal {
             return &static_cast<const ExtrusionLoop*>(entity)->paths;
         if (const auto *arc = dynamic_cast<const ExtrusionLoopArc*>(entity))
             return &arc->paths;
+        // Cut inner loops keep their depth. Ordinary open Arachne lines have inset_idx == -1.
+        if (entity->inset_idx >= 2)
+            if (const auto *arc = dynamic_cast<const ExtrusionMultiPath*>(entity))
+                return &arc->paths;
         return nullptr;
     }
 

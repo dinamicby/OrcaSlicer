@@ -4,6 +4,7 @@
 #include "Print.hpp"
 
 #include <oneapi/tbb/parallel_for.h>
+#include <map>
 #include <optional>
 
 namespace Slic3r {
@@ -56,13 +57,39 @@ struct BridgeCut
     ExPolygons   zone;
     ExPolygons   freed;
     ExPolygons   reserved;
+};
+
+// Compatible regions share perimeters. Only the boundary with another region needs clearance.
+struct WallCut
+{
+    const BridgeCut &area;
+    ExPolygons       neighbors;
+    std::map<coord_t, BridgeAnchorBoundary> boundaries;
+
+    explicit WallCut(const BridgeCut &cut) : area(cut)
+    {
+        for (const LayerRegion *other : area.region->layer()->regions())
+            if (other != area.region)
+                append(neighbors, to_expolygons(other->slices.surfaces));
+    }
+
+    const BridgeAnchorBoundary &boundary(const ExtrusionPath &path)
+    {
+        // Arachne can vary the width along one loop. Reuse the boundary for equal widths.
+        const coord_t radius = neighbors.empty() ? 0 : scaled<coord_t>(0.5f * path.width);
+        auto it = boundaries.find(radius);
+        if (it == boundaries.end()) {
+            Lines lines = radius == 0 ? to_lines(area.zone) : to_lines(diff_ex(area.zone, offset_ex(neighbors, float(radius))));
+            it = boundaries.try_emplace(radius, std::move(lines)).first;
+        }
+        return it->second;
+    }
 
     bool may_drop(const ExtrusionMultiPath &arc) const
     {
-        if (!reserved.empty() && !intersection_pl(arc.as_polylines(), reserved).empty())
+        if (!area.reserved.empty() && !intersection_pl(arc.as_polylines(), area.reserved).empty())
             return false;
-        return region->layer()->regions().size() == 1 ||
-               diff_pl(arc.as_polylines(), to_expolygons(region->slices.surfaces)).empty();
+        return neighbors.empty() || intersection_ex(arc.polygons_covered_by_width(), neighbors).empty();
     }
 };
 
@@ -81,7 +108,7 @@ ExPolygons solid_below(const Layer &lower)
     return diff_ex(lower.lslices, sparse);
 }
 
-LayerCuts find_zones(Layer &layer)
+LayerCuts find_zones(Layer &layer, ExPolygons &solid_for_flow)
 {
     LayerCuts cuts;
     std::optional<ExPolygons> solid;
@@ -114,19 +141,20 @@ LayerCuts find_zones(Layer &layer)
                 cuts.push_back({region, i, p, std::move(zone), {}, {}});
         }
     }
+    if (!cuts.empty())
+        solid_for_flow = std::move(*solid);
     return cuts;
 }
 
 // Protype: keep adjacent width and overhang changes together, including across the old loop origin.
-bool cut_wall(const ExtrusionEntity &entity, const BridgeCut &area, const BridgeAnchorBoundary &boundary,
-              ExtrusionEntityCollection &kept, Polygons &removed)
+bool cut_wall(const ExtrusionEntity &entity, WallCut &cut, ExtrusionEntityCollection &kept, Polygons &removed)
 {
     std::vector<ExtrusionPaths> runs;
-    bool cut = false;
+    bool changed = false;
     auto split = [&](const ExtrusionPath &path) {
-        for (auto &piece : split_at_bridge_anchors(path, boundary)) {
+        for (auto &piece : split_at_bridge_anchors(path, cut.boundary(path))) {
             if (piece.inside) {
-                cut = true;
+                changed = true;
                 piece.path.polygons_covered_by_spacing(removed, 0.f);
             } else {
                 if (runs.empty() || runs.back().back().last_point() != piece.path.first_point())
@@ -143,7 +171,7 @@ bool cut_wall(const ExtrusionEntity &entity, const BridgeCut &area, const Bridge
             split(path);
     } else if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity))
         split(*path);
-    if (!cut)
+    if (!changed)
         return false;
 
     if (entity.is_loop() && runs.size() > 1 && runs.back().back().last_point() == runs.front().front().first_point()) {
@@ -154,7 +182,7 @@ bool cut_wall(const ExtrusionEntity &entity, const BridgeCut &area, const Bridge
     for (auto &run : runs) {
         auto arc = std::make_unique<ExtrusionMultiPath>();
         arc->paths = std::move(run);
-        if (arc->length() < 2. * scale_(arc->paths.front().width) && area.may_drop(*arc)) {
+        if (arc->length() < 2. * scale_(arc->paths.front().width) && cut.may_drop(*arc)) {
             arc->polygons_covered_by_spacing(removed, 0.f);
             continue;
         }
@@ -165,19 +193,19 @@ bool cut_wall(const ExtrusionEntity &entity, const BridgeCut &area, const Bridge
     return true;
 }
 
-void cut_walls(ExtrusionEntityCollection &walls, const BridgeCut &area, const BridgeAnchorBoundary &boundary, Polygons &removed)
+void cut_walls(ExtrusionEntityCollection &walls, WallCut &cut, Polygons &removed)
 {
     auto &entities = walls.entities;
     for (size_t i = 0; i < entities.size();) {
         ExtrusionEntity *entity = entities[i];
         ExtrusionEntityCollection kept;
         if (auto *group = dynamic_cast<ExtrusionEntityCollection *>(entity)) {
-            cut_walls(*group, area, boundary, removed);
+            cut_walls(*group, cut, removed);
             if (!group->empty()) {
                 ++i;
                 continue;
             }
-        } else if (entity->inset_idx < 2 || !cut_wall(*entity, area, boundary, kept, removed)) {
+        } else if (entity->inset_idx < 2 || !cut_wall(*entity, cut, kept, removed)) {
             ++i;
             continue;
         }
@@ -194,12 +222,12 @@ void cut_layer(LayerCuts &cuts)
     for (BridgeCut &cut : cuts) {
         if (cut.zone.empty())
             continue;
-        const BridgeAnchorBoundary boundary(to_lines(cut.zone));
+        WallCut wall_cut(cut);
         Polygons removed;
         // Protype: the owner of compatible walls may be a different region.
         for (LayerRegion *owner : cut.region->layer()->regions())
             if (owner == cut.region || Layer::is_perimeter_compatible(owner->region(), cut.region->region()))
-                cut_walls(owner->perimeters, cut, boundary, removed);
+                cut_walls(owner->perimeters, wall_cut, removed);
         if (!removed.empty()) {
             cut.freed = closing_ex(union_ex(removed), 0.25f * cut.spacing, ClipperLib::jtMiter, 3.);
             if (cut.region->layer()->regions().size() > 1)
@@ -259,10 +287,12 @@ void PrintObject::anchor_bridges_on_walls()
     if (!has_bridge_wall_anchors(*this) || m_layers.size() < 2)
         return;
 
+    // Snapshot the lower layer before adjacent layers start growing their fill in parallel.
     std::vector<LayerCuts> cuts(m_layers.size());
+    std::vector<ExPolygons> solids(m_layers.size());
     tbb::parallel_for(size_t(1), m_layers.size(), [&](size_t i) {
         m_print->throw_if_canceled();
-        cuts[i] = find_zones(*m_layers[i]);
+        cuts[i] = find_zones(*m_layers[i], solids[i]);
     });
 
     // Protype: only consecutive candidates need the actual footprints before the parallel pass.
@@ -287,6 +317,15 @@ void PrintObject::anchor_bridges_on_walls()
             cut_layer(cuts[i]);
         for (BridgeCut &cut : cuts[i])
             grow_bridge(cut);
+        for (LayerRegion *region : m_layers[i]->regions()) {
+            const ExPolygons &freed = region->bridge_anchor_areas;
+            if (freed.empty())
+                continue;
+            // Free tips can run into the wall overlap. Clip those too, without extending into the span.
+            const float reach = 0.5f * region->flow(frPerimeter).scaled_spacing();
+            const ExPolygons overlap = diff_ex(offset_ex(freed, reach), region->fill_no_overlap_expolygons);
+            region->bridge_anchor_support = intersection_ex(union_ex(freed, overlap), solids[i]);
+        }
         for (LayerRegion *region : m_layers[i - 1]->regions())
             clear_and_shrink(region->bridge_ensuring_areas);
     });

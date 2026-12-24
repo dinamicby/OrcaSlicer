@@ -1170,17 +1170,23 @@ void export_group_fills_to_svg(const char *path, const std::vector<SurfaceFill> 
 }
 #endif
 
-// Protype: a supported part of a thick bridge only has one layer of room.
-static void limit_bridge_flow(ExtrusionEntity *&entity, const BridgeAnchorBoundary &boundary, float spacing, float height)
+// Protype: a supported part of a bridge only has one layer of room.
+static void limit_bridge_flow(ExtrusionEntity *&entity, const BridgeAnchorBoundary &boundary, float spacing, float height,
+                              double internal_ratio)
 {
     if (auto *collection = dynamic_cast<ExtrusionEntityCollection *>(entity)) {
         for (auto *&child : collection->entities)
-            limit_bridge_flow(child, boundary, spacing, height);
+            limit_bridge_flow(child, boundary, spacing, height, internal_ratio);
         return;
     }
     const auto *path = dynamic_cast<const ExtrusionPath *>(entity);
+    if (!path || (path->role() != erBridgeInfill && path->role() != erInternalBridgeInfill))
+        return;
+
+    // GCode applies the internal ratio later. Leave thin strokes intact at the rounding boundary.
+    const double ratio = path->role() == erInternalBridgeInfill ? internal_ratio : 1.;
     const double limit = double(spacing) * height;
-    if (!path || (path->role() != erBridgeInfill && path->role() != erInternalBridgeInfill) || path->mm3_per_mm <= limit)
+    if (ratio <= 0. || path->mm3_per_mm * ratio <= limit * (1. + 1e-6))
         return;
 
     auto pieces = split_at_bridge_anchors(*path, boundary);
@@ -1194,7 +1200,7 @@ static void limit_bridge_flow(ExtrusionEntity *&entity, const BridgeAnchorBounda
     line->paths.reserve(pieces.size());
     for (auto &piece : pieces) {
         if (piece.inside) {
-            piece.path.mm3_per_mm = limit;
+            piece.path.mm3_per_mm = limit / ratio;
             piece.path.height = height;
             piece.path.width = Flow::rounded_rectangle_extrusion_width_from_spacing(spacing, height);
         }
@@ -1339,21 +1345,15 @@ void Layer::make_fills(FillAdaptive::Octree* adaptive_fill_octree, FillAdaptive:
 		}
 
         // Protype: group_fills can put compatible regions into a single collection.
-        if (params.flow.bridge() && surface_fill.surface.is_bridge() && first_fill < entities.size()) {
+        if (surface_fill.surface.is_bridge() && first_fill < entities.size()) {
             ExPolygons anchors;
-            for (size_t id : surface_fill.region_id_group) {
-                const LayerRegion &region = *m_regions[id];
-                if (region.bridge_anchor_areas.empty())
-                    continue;
-                append(anchors, region.bridge_anchor_areas);
-                // Protype: free tips can run into the wall overlap. Keep the span boundary fixed.
-                const float reach = 0.5f * region.flow(frPerimeter).scaled_spacing();
-                append(anchors, diff_ex(offset_ex(region.bridge_anchor_areas, reach), region.fill_no_overlap_expolygons));
-            }
+            for (size_t id : surface_fill.region_id_group)
+                append(anchors, m_regions[id]->bridge_anchor_support);
             if (!anchors.empty()) {
                 const BridgeAnchorBoundary boundary(to_lines(union_ex(anchors)));
+                const float pitch = float(surface_fill.params.spacing) / std::max(1.f, params.density);
                 for (size_t i = first_fill; i < entities.size(); ++i)
-                    limit_bridge_flow(entities[i], boundary, surface_fill.params.spacing, float(height));
+                    limit_bridge_flow(entities[i], boundary, pitch, float(height), region_config.internal_bridge_flow.value);
             }
         }
     }
