@@ -433,13 +433,18 @@ Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerR
         }
         if (polygons.empty() && !has_loop_arcs) {
           Points p;
-          ex_entity->collect_points(p);
+          // Protype: open inner walls left by a bridge have no seam.
+          for (const auto *perimeter : static_cast<const ExtrusionEntityCollection*>(ex_entity)->entities)
+            if (perimeter->is_loop() || perimeter->inset_idx < 2)
+              perimeter->collect_points(p);
+          if (p.empty())
+            continue;
           polygons.emplace_back(std::move(p));
           corresponding_regions_out.push_back(layer_region);
         }
       } else if (dynamic_cast<const ExtrusionLoopArc*>(ex_entity)) {
         layer_has_arcs = true;
-      } else {
+      } else if (ex_entity->is_loop() || ex_entity->inset_idx < 2) {
         Points p;
         ex_entity->collect_points(p);
         polygons.emplace_back(std::move(p));

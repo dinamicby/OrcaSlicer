@@ -1,5 +1,6 @@
 #include "Layer.hpp"
 #include "ClipperUtils.hpp"
+#include "BridgeWallAnchors.hpp"
 #include "Print.hpp"
 #include "Fill/Fill.hpp"
 #include "ShortestPath.hpp"
@@ -189,6 +190,17 @@ void Layer::make_perimeters()
 {
     BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id();
     
+    // Protype: a fresh perimeter pass replaces the previous bridge cuts.
+    for (LayerRegion *region : m_regions) {
+        if (!region->bridge_anchor_areas.empty() || bridge_anchor_count(region->region().config()) > 0) {
+            region->fill_no_overlap_expolygons.clear();
+            region->fill_expolygons.clear();
+            region->fill_surfaces.clear();
+            region->bridge_anchor_areas.clear();
+        }
+        region->bridge_ensuring_areas.clear();
+    }
+
     // keep track of regions whose perimeters we have already generated
     std::vector<unsigned char> done(m_regions.size(), false);
     

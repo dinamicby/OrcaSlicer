@@ -1,6 +1,7 @@
 #include "Exception.hpp"
 #include "Print.hpp"
 #include "BoundingBox.hpp"
+#include "BridgeWallAnchors.hpp"
 #include "ClipperUtils.hpp"
 #include "ElephantFootCompensation.hpp"
 #include "Geometry.hpp"
@@ -552,6 +553,10 @@ void PrintObject::prepare_infill()
     // the following step needs to be done before combination because it may need
     // to remove only half of the combined infill
     this->bridge_over_infill();
+    m_print->throw_if_canceled();
+
+    // Protype: cut the finished walls only after both kinds of bridges are known.
+    this->anchor_bridges_on_walls();
     m_print->throw_if_canceled();
 
     // combine fill surfaces to honor the "infill every N layers" option
@@ -1189,6 +1194,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "overhang_reverse"
             || opt_key == "overhang_reverse_internal_only"
             || opt_key == "overhang_reverse_threshold"
+            || opt_key == "bridge_anchor_walls"
             || opt_key == "wall_sequence_auto_threshold"
             || opt_key == "wall_direction"
             || opt_key == "enable_overhang_speed"
@@ -1270,6 +1276,10 @@ bool PrintObject::invalidate_state_by_config_options(
 
 bool PrintObject::invalidate_step(PrintObjectStep step)
 {
+    // Protype: preparing anchored bridges consumes the original inner loops.
+    if (step == posPrepareInfill && has_bridge_wall_anchors(*this))
+        step = posPerimeters;
+
 	bool invalidated = Inherited::invalidate_step(step);
 
     // propagate to dependent steps
@@ -3018,6 +3028,9 @@ void PrintObject::bridge_over_infill()
                 ExPolygons additional_ensuring = intersection_ex(additional_ensuring_areas, near_perimeters);
 
                 SurfacesPtr internal_infills = region->fill_surfaces.filter_by_type(stInternal);
+                // Protype: the ensuring strip is printed over sparse fill, not a supporting wall.
+                if (!additional_ensuring.empty() && has_bridge_wall_anchors(*po))
+                    region->bridge_ensuring_areas = intersection_ex(internal_infills, additional_ensuring);
                 ExPolygons new_internal_infills = diff_ex(internal_infills, cut_from_infill);
                 new_internal_infills            = diff_ex(new_internal_infills, additional_ensuring);
                 for (const ExPolygon &ep : new_internal_infills) {
