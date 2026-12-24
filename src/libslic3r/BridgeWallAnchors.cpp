@@ -260,9 +260,9 @@ void grow_bridge(BridgeCut &cut)
         room = intersection_ex(region.slices.surfaces, room);
 
     auto join = [p](const ExPolygons &a, const ExPolygons &b) {
-        // Protype: close narrow gaps only where the new room meets the original fill.
-        const ExPolygons near = offset_ex(b, 0.5f * p, ClipperLib::jtMiter, 3.);
-        return union_ex(a, closing_ex(union_ex(intersection_ex(a, near), b), 0.25f * p, ClipperLib::jtMiter, 3.));
+        // Protype: close narrow gaps only where the new room meets the original fill. "near" is a macro in windows.h.
+        const ExPolygons around = offset_ex(b, 0.5f * p, ClipperLib::jtMiter, 3.);
+        return union_ex(a, closing_ex(union_ex(intersection_ex(a, around), b), 0.25f * p, ClipperLib::jtMiter, 3.));
     };
     region.fill_no_overlap_expolygons = join(region.fill_no_overlap_expolygons, cut.freed);
     region.fill_expolygons = join(region.fill_expolygons, room);
