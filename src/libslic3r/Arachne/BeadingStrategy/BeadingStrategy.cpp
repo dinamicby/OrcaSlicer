@@ -24,6 +24,7 @@ BeadingStrategy::BeadingStrategy(const BeadingStrategy &other)
     , default_transition_length(other.default_transition_length)
     , transitioning_angle(other.transitioning_angle)
     , name(other.name)
+    , fixed_outer_walls_thickness(other.fixed_outer_walls_thickness)
 {}
 
 coord_t BeadingStrategy::getTransitioningLength(coord_t lower_bead_count) const
@@ -43,6 +44,8 @@ float BeadingStrategy::getTransitionAnchorPos(coord_t lower_bead_count) const
 
 std::vector<coord_t> BeadingStrategy::getNonlinearThicknesses(coord_t lower_bead_count) const
 {
+    if (fixed_outer_walls_thickness > 0 && lower_bead_count == 2)
+        return {fixed_outer_walls_thickness};
     return {};
 }
 

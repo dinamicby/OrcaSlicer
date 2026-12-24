@@ -35,7 +35,8 @@ namespace Slic3r::Arachne
          *                                    average of the outer and inner walls at that bead count.
          * /param minimum_variable_line_ratio Minimum factor that the variable line might deviate from the optimal width.
          */
-        RedistributeBeadingStrategy(coord_t optimal_width_outer, double minimum_variable_line_ratio, BeadingStrategyPtr parent);
+        RedistributeBeadingStrategy(coord_t optimal_width_outer, double minimum_variable_line_ratio, coord_t min_middle_width,
+                                    BeadingStrategyPtr parent);
 
         ~RedistributeBeadingStrategy() override = default;
 
@@ -53,6 +54,7 @@ namespace Slic3r::Arachne
         BeadingStrategyPtr parent;
         coord_t optimal_width_outer;
         double minimum_variable_line_ratio;
+        coord_t min_middle_width;
     };
 
 } // namespace Slic3r::Arachne

@@ -14,13 +14,17 @@ namespace Slic3r::Arachne
 
 RedistributeBeadingStrategy::RedistributeBeadingStrategy(const coord_t      optimal_width_outer,
                                                          const double       minimum_variable_line_ratio,
+                                                         const coord_t      min_middle_width,
                                                          BeadingStrategyPtr parent)
     : BeadingStrategy(*parent)
     , parent(std::move(parent))
     , optimal_width_outer(optimal_width_outer)
     , minimum_variable_line_ratio(minimum_variable_line_ratio)
+    , min_middle_width(min_middle_width)
 {
     name = "RedistributeBeadingStrategy";
+    if (min_middle_width > 0)
+        fixed_outer_walls_thickness = 2 * optimal_width_outer;
 }
 
 coord_t RedistributeBeadingStrategy::getOptimalThickness(coord_t bead_count) const
@@ -35,6 +39,10 @@ coord_t RedistributeBeadingStrategy::getTransitionThickness(coord_t lower_bead_c
     switch (lower_bead_count) {
     case 0: return minimum_variable_line_ratio * optimal_width_outer;
     case 1: return (1.0 + parent->getSplitMiddleThreshold()) * optimal_width_outer;
+    case 2:
+        if (min_middle_width > 0)
+            return std::min(parent->getTransitionThickness(0), min_middle_width) + 2 * optimal_width_outer;
+        [[fallthrough]];
     default: return parent->getTransitionThickness(lower_bead_count - 2) + 2 * optimal_width_outer;
     }
 }
@@ -45,7 +53,10 @@ coord_t RedistributeBeadingStrategy::getOptimalBeadCount(coord_t thickness) cons
         return 0;
     if (thickness <= 2 * optimal_width_outer)
         return thickness > (1.0 + parent->getSplitMiddleThreshold()) * optimal_width_outer ? 2 : 1;
-    return parent->getOptimalBeadCount(thickness - 2 * optimal_width_outer) + 2;
+    const coord_t count = parent->getOptimalBeadCount(thickness - 2 * optimal_width_outer) + 2;
+    if (min_middle_width > 0 && thickness - 2 * optimal_width_outer >= min_middle_width)
+        return std::max<coord_t>(3, count);
+    return count;
 }
 
 coord_t RedistributeBeadingStrategy::getTransitioningLength(coord_t lower_bead_count) const
@@ -83,7 +94,9 @@ BeadingStrategy::Beading RedistributeBeadingStrategy::compute(coord_t thickness,
     }
 
     // Insert the outer wall(s) around the previously computed inner wall(s), which may be empty:
-    const coord_t actual_outer_thickness = bead_count > 2 ? std::min(thickness / 2, optimal_width_outer) : thickness / bead_count;
+    // Protype: leave excess spacing between two full outer beads for a separate middle line.
+    const bool keep_outer = min_middle_width > 0 && bead_count == 2 && inner_thickness > 0;
+    const coord_t actual_outer_thickness = bead_count > 2 || keep_outer ? std::min(thickness / 2, optimal_width_outer) : thickness / bead_count;
     ret.bead_widths.insert(ret.bead_widths.begin(), actual_outer_thickness);
     ret.toolpath_locations.insert(ret.toolpath_locations.begin(), actual_outer_thickness / 2);
     if (bead_count > 1) {
